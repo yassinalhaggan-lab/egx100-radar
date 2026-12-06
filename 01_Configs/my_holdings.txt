@@ -1,0 +1,1 @@
+# One ticker per line (no .CA), e.g. COMI

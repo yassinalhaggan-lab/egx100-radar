@@ -1,0 +1,50 @@
+name: EGX100 Daily Radar
+
+on:
+  schedule:
+    # Sunday-Thursday 13:30 UTC (15:30 Cairo in winter time; 16:30 during Egyptian DST)
+    - cron: "30 13 * * 0-4"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: egx100-radar
+  cancel-in-progress: false
+
+jobs:
+  radar:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt
+
+      - name: Run radar (scan, Excel export, Telegram alert)
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+        run: python 02_Scripts/01_egx100_tech_radar.py
+
+      - name: Commit updated outputs
+        run: |
+          git config user.name "egx-radar-bot"
+          git config user.email "egx-radar-bot@users.noreply.github.com"
+          git add 03_Market_Data 04_Signals_Excel
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+          else
+            git commit -m "Radar update $(date -u +'%Y-%m-%d %H:%M UTC')"
+            git pull --rebase origin "${GITHUB_REF_NAME}"
+            git push
+          fi
