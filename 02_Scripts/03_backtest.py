@@ -38,6 +38,7 @@ spec.loader.exec_module(radar)
 WARMUP = 200
 SCENARIOS = ["T1", "T2", "SIGNAL_EXIT"]
 REPORT = os.path.join(radar.OUT_DIR, "Backtest_Report.xlsx")
+BREADTH_GRID = [30, 40, 50, 60]  # exploration grid only; the live threshold is set in settings.json
 
 
 def signals_for(d):
@@ -50,7 +51,7 @@ def signals_for(d):
     return out
 
 
-def simulate(ticker, d, sigs, scenario, cost_pct, min_val):
+def simulate(ticker, d, sigs, scenario, cost_pct, min_val, breadth=None, min_breadth=None):
     o, h, l, c = (d[k].values for k in ("Open", "High", "Low", "Close"))
     atr, val = d["ATR14"].values, d["Avg_Val20"].values
     n, trades, i = len(d), [], WARMUP
@@ -62,6 +63,11 @@ def simulate(ticker, d, sigs, scenario, cost_pct, min_val):
         if min_val is not None and not (val[i] >= min_val):
             i += 1
             continue
+        if min_breadth is not None:
+            b = breadth.get(d.index[i], np.nan)
+            if not (b >= min_breadth):
+                i += 1
+                continue
         entry = o[i + 1]
         risk = radar.ATR_SL_MULT * atr[i]
         sl, t1, t2 = entry - risk, entry + radar.T1_R * risk, entry + radar.T2_R * risk
@@ -115,19 +121,32 @@ def main():
     cost = settings.get("round_trip_cost_pct") or 0.0
     min_val = settings.get("min_avg_value_egp")
     tickers = radar.read_list(radar.TICKERS_FILE)
-    all_trades, tested, skipped, ranges = [], 0, [], []
+    data, skipped, ranges = {}, [], []
     for t in tickers:
         df = radar.load_cached(t)
         if df is None or len(df) < WARMUP + 20:
             skipped.append(t)
             continue
         d = radar.add_indicators(df)
-        sigs = signals_for(d)
+        data[t] = (d, signals_for(d))
         ranges.append((d.index[WARMUP].date(), d.index[-1].date()))
-        tested += 1
-        for sc in SCENARIOS:
-            all_trades += simulate(t, d, sigs, sc, cost, min_val)
-    trades = pd.DataFrame(all_trades)
+    tested = len(data)
+
+    # Market breadth: % of tested stocks closing above their EMA50, per date.
+    above = pd.DataFrame({t: (d["Close"] > d["EMA50"]).where(d["EMA50"].notna() & (np.arange(len(d)) >= WARMUP))
+                          for t, (d, _) in data.items()})
+    breadth = above.astype(float).mean(axis=1) * 100
+    min_breadth_cfg = settings.get("regime_min_breadth_pct")
+
+    def run(min_breadth, scenarios=SCENARIOS):
+        out = []
+        for t, (d, sigs) in data.items():
+            for sc in scenarios:
+                out += simulate(t, d, sigs, sc, cost, min_val, breadth, min_breadth)
+        return pd.DataFrame(out)
+
+    all_trades = run(min_breadth_cfg)
+    trades = all_trades
     if trades.empty:
         raise SystemExit("No trades generated — check the cached data.")
 
@@ -138,6 +157,26 @@ def main():
             g = tsc if sig == "ALL BUYS" else tsc[tsc["Signal"] == sig]
             rows.append({"Scenario": sc, "Signal": sig, **stats(g)})
     summary = pd.DataFrame(rows)
+
+    sweep_rows, q_rows = [], []
+    for thr in [None] + BREADTH_GRID:
+        tr = run(thr, ["T1", "T2"])
+        tr = tr[tr["Status"] == "CLOSED"]
+        for sc in ["T1", "T2"]:
+            g = tr[tr["Scenario"] == sc]
+            st = stats(g)
+            sweep_rows.append({"Min_Breadth_%": "off" if thr is None else thr, "Scenario": sc,
+                               "Trades_Closed": st["Trades_Closed"], "Win_Rate_%": st["Win_Rate_%"],
+                               "Avg_R": st["Avg_R"], "Profit_Factor": st["Profit_Factor"]})
+            g = g.assign(Quarter=pd.PeriodIndex(pd.to_datetime(g["Signal_Date"]), freq="Q").astype(str))
+            for q, gq in g.groupby("Quarter"):
+                q_rows.append({"Min_Breadth_%": "off" if thr is None else thr, "Scenario": sc,
+                               "Quarter": q, "Trades": len(gq), "Avg_R": gq["R"].mean()})
+    sweep = pd.DataFrame(sweep_rows)
+    by_q = pd.DataFrame(q_rows).pivot_table(index=["Scenario", "Min_Breadth_%"], columns="Quarter",
+                                            values="Avg_R").reset_index()
+    by_q.columns = [str(c) for c in by_q.columns]
+    pct_days = {thr: float((breadth.dropna() >= thr).mean() * 100) for thr in BREADTH_GRID}
 
     first = min(r[0] for r in ranges)
     last = max(r[1] for r in ranges)
@@ -154,6 +193,8 @@ def main():
     ]})
     with pd.ExcelWriter(REPORT, engine="openpyxl") as xw:
         radar._write_sheet(xw, "Summary", summary, color_by_signal=False)
+        radar._write_sheet(xw, "Breadth_Sweep", sweep, color_by_signal=False)
+        radar._write_sheet(xw, "Breadth_By_Quarter", by_q, color_by_signal=False)
         radar._write_sheet(xw, "Trades", trades, color_by_signal=False)
         radar._write_sheet(xw, "Notes", notes, color_by_signal=False)
 
@@ -161,6 +202,12 @@ def main():
     print(notes["Notes"].to_string(index=False, header=False))
     print()
     print(summary.round(2).to_string(index=False))
+    print("\nMarket-trend (breadth) filter sweep, closed trades, all buy signals:")
+    print(sweep.round(2).to_string(index=False))
+    print("\nAvg R by quarter:")
+    print(by_q.round(2).to_string(index=False))
+    print("\nShare of days with breadth at or above each level:",
+          {k: round(v) for k, v in pct_days.items()})
     print(f"\nReport: {REPORT}")
 
 

@@ -390,6 +390,21 @@ def apply_liquidity_and_regime(scan, settings):
     return scan, breadth
 
 
+def breadth_of(scan):
+    ok = scan[scan["EMA50"].notna()]
+    return float((ok["Close"] > ok["EMA50"]).mean() * 100) if len(ok) else float("nan")
+
+
+def held_back_line(scan, settings):
+    """Explain an empty buy list when the market-trend filter is suppressing setups."""
+    thr = settings.get("regime_min_breadth_pct")
+    if thr is None or "Regime" not in scan or not (scan["Regime"] == "FAIL").any():
+        return ""
+    n = int(scan["Signal"].isin(BUYS).sum())
+    return (f"Market-trend filter ON: only {breadth_of(scan):.0f}% of stocks are above EMA50 "
+            f"(minimum {thr}%). {n} buy setups held back.")
+
+
 def eligible_buys(scan):
     m = scan["Signal"].isin(BUYS)
     for col in ("TV_Filter", "Liquidity_Flag", "Regime"):
@@ -600,7 +615,7 @@ def _fmt_setup(r):
             f"T1 {r['Target_1']:.2f} | T2 {r['Target_2']:.2f} | Shares {int(r['Rec_Shares'])}")
 
 
-def build_postclose_message(scan, holdings, prev_keys, issues, breadth, warn, show_portfolio=False):
+def build_postclose_message(scan, holdings, prev_keys, issues, breadth, warn, show_portfolio=False, settings=None):
     lines = [f"*EGX100 Radar — data as of {scan['Date'].max()}*"]
     if warn:
         lines += ["", warn]
@@ -617,6 +632,9 @@ def build_postclose_message(scan, holdings, prev_keys, issues, breadth, warn, sh
     keys = buys["Ticker"] + "|" + buys["Signal"]
     is_new = ~keys.isin(prev_keys)
     new, cont = buys[is_new.values], buys[~is_new.values]
+    held = held_back_line(scan, settings or {})
+    if held:
+        lines += ["", held]
     lines += ["", f"*NEW BUY SETUPS ({len(new)})*"]
     if len(new):
         lines += [_fmt_setup(r) for _, r in new.head(MAX_TELEGRAM_SETUPS).iterrows()]
@@ -661,6 +679,9 @@ def build_preopen_message(scan, holdings, settings, warn):
             lines.append("No holdings listed")
 
     buys = rank_buys(eligible_buys(scan)).head(int(settings.get("preopen_max_setups") or 5))
+    held = held_back_line(scan, settings)
+    if held:
+        lines += ["", held]
     lines += ["", f"*TOP SETUPS ({len(buys)})*"]
     if len(buys):
         for _, r in buys.iterrows():
@@ -825,7 +846,7 @@ def run_postclose(args, settings):
         except Exception:
             prev = []
     msg = build_postclose_message(scan, holdings, prev, issues, breadth, warn,
-                                  bool(settings.get("show_portfolio")))
+                                  bool(settings.get("show_portfolio")), settings)
     with open(LAST_RUN_JSON, "w", encoding="utf-8") as f:
         json.dump((buys["Ticker"] + "|" + buys["Signal"]).tolist(), f)
 
