@@ -69,6 +69,8 @@ DEFAULT_SETTINGS = {
         "regime_min_breadth_pct": "Suppress buys when percent of scanned stocks above EMA50 is below this. null = off",
         "max_gap_pct": "Pre-open plan: skip a setup if the open gaps more than this percent from entry. null = not shown",
         "preopen_max_setups": "How many setups the pre-open message lists",
+        "show_portfolio": "true = add portfolio / holdings sections to the Telegram messages",
+        "capital_egp": "Capital used for position sizing (EGP). null = spec default of 100000",
     },
     "min_avg_value_egp": None,
     "max_adv_pct": None,
@@ -76,6 +78,8 @@ DEFAULT_SETTINGS = {
     "regime_min_breadth_pct": None,
     "max_gap_pct": None,
     "preopen_max_setups": 5,
+    "show_portfolio": False,
+    "capital_egp": None,
 }
 
 # Default list = EGX 100 constituents per investing.com (copy of 19 Sep 2026) with
@@ -309,7 +313,8 @@ def levels(entry, atr, settings, avg_vol20=None):
     sl = entry - ATR_SL_MULT * atr
     risk = entry - sl
     cost = (settings.get("round_trip_cost_pct") or 0.0) * entry
-    shares = min((CAPITAL_EGP * RISK_PER_TRADE_PCT) // (risk + cost), CAPITAL_EGP // entry)
+    capital = settings.get("capital_egp") or CAPITAL_EGP
+    shares = min((capital * RISK_PER_TRADE_PCT) // (risk + cost), capital // entry)
     cap = settings.get("max_adv_pct")
     if cap and avg_vol20 and math.isfinite(avg_vol20):
         shares = min(shares, int(avg_vol20 * cap / 100.0))
@@ -591,17 +596,18 @@ def _fmt_setup(r):
             f"T1 {r['Target_1']:.2f} | T2 {r['Target_2']:.2f} | Shares {int(r['Rec_Shares'])}")
 
 
-def build_postclose_message(scan, holdings, prev_keys, issues, breadth, warn):
+def build_postclose_message(scan, holdings, prev_keys, issues, breadth, warn, show_portfolio=False):
     lines = [f"*EGX100 Radar — data as of {scan['Date'].max()}*"]
     if warn:
         lines += ["", warn]
-    ex = scan[(scan["Signal"] == "EXIT / TAKE PROFIT") & scan["Ticker"].isin(holdings)]
-    lines += ["", "*PORTFOLIO EXIT ALERTS*"]
-    if len(ex):
-        for _, r in ex.iterrows():
-            lines.append(f"• *{r['Ticker']}* close {r['Close']:.2f} | RSI {r['RSI14']:.0f} | {r['Notes']}")
-    else:
-        lines.append("None")
+    if show_portfolio:
+        ex = scan[(scan["Signal"] == "EXIT / TAKE PROFIT") & scan["Ticker"].isin(holdings)]
+        lines += ["", "*PORTFOLIO EXIT ALERTS*"]
+        if len(ex):
+            for _, r in ex.iterrows():
+                lines.append(f"• *{r['Ticker']}* close {r['Close']:.2f} | RSI {r['RSI14']:.0f} | {r['Notes']}")
+        else:
+            lines.append("None")
 
     buys = rank_buys(eligible_buys(scan))
     keys = buys["Ticker"] + "|" + buys["Signal"]
@@ -635,19 +641,20 @@ def build_preopen_message(scan, holdings, settings, warn):
     lines = [f"*EGX100 Pre-open plan — based on close of {scan['Date'].max()}*"]
     if warn:
         lines += ["", warn]
-    hv = holdings_view(scan, holdings)
-    lines += ["", "*PORTFOLIO*"]
-    if len(hv):
-        for _, r in hv.iterrows():
-            extra = ""
-            if pd.notna(r.get("My_Entry")):
-                extra = (f" | P&L {r['PnL_%']:+.1f}% | SL {r['My_SL']:.2f} | "
-                         f"T1 {r['My_T1']:.2f} | T2 {r['My_T2']:.2f}")
-            flag = "  *EXIT SIGNAL*" if r["Signal"] == "EXIT / TAKE PROFIT" else ""
-            lines.append(f"• *{r['Ticker']}* {r['Signal']}{flag}\n"
-                         f"  Close {r['Close']:.2f} | EMA20 {r['EMA20']:.2f} | EMA50 {r['EMA50']:.2f}{extra}")
-    else:
-        lines.append("No holdings listed")
+    if settings.get("show_portfolio"):
+        hv = holdings_view(scan, holdings)
+        lines += ["", "*PORTFOLIO*"]
+        if len(hv):
+            for _, r in hv.iterrows():
+                extra = ""
+                if pd.notna(r.get("My_Entry")):
+                    extra = (f" | P&L {r['PnL_%']:+.1f}% | SL {r['My_SL']:.2f} | "
+                             f"T1 {r['My_T1']:.2f} | T2 {r['My_T2']:.2f}")
+                flag = "  *EXIT SIGNAL*" if r["Signal"] == "EXIT / TAKE PROFIT" else ""
+                lines.append(f"• *{r['Ticker']}* {r['Signal']}{flag}\n"
+                             f"  Close {r['Close']:.2f} | EMA20 {r['EMA20']:.2f} | EMA50 {r['EMA50']:.2f}{extra}")
+        else:
+            lines.append("No holdings listed")
 
     buys = rank_buys(eligible_buys(scan)).head(int(settings.get("preopen_max_setups") or 5))
     lines += ["", f"*TOP SETUPS ({len(buys)})*"]
@@ -662,7 +669,7 @@ def build_preopen_message(scan, holdings, settings, warn):
     return "\n".join(lines)
 
 
-def build_review_message(scan, log, summ):
+def build_review_message(scan, log, summ, show_portfolio=False):
     """After-session review: did today's bar confirm yesterday's plan, and how is the
     logged track record doing against the break-even implied by the 1.5R / 1R rules."""
     today = scan["Date"].max()
@@ -698,15 +705,16 @@ def build_review_message(scan, log, summ):
             up = sum(c > 0 for c in changes)
             lines.append(f"Closed above entry: {up} of {len(changes)} | average move vs entry {np.mean(changes):+.1f}%")
 
-    hold = scan[scan["Ticker"].isin(read_holdings())]
-    if len(hold):
-        lines += ["", "*Your holdings today*"]
-        for _, r in hold.iterrows():
-            px = load_cached(r["Ticker"])
-            d1 = ""
-            if px is not None and len(px) > 1:
-                d1 = f" | day {(px['Close'].iloc[-1] / px['Close'].iloc[-2] - 1) * 100:+.1f}%"
-            lines.append(f"• *{r['Ticker']}* {r['Signal']} | close {r['Close']:.2f}{d1}")
+    if show_portfolio:
+        hold = scan[scan["Ticker"].isin(read_holdings())]
+        if len(hold):
+            lines += ["", "*Your holdings today*"]
+            for _, r in hold.iterrows():
+                px = load_cached(r["Ticker"])
+                d1 = ""
+                if px is not None and len(px) > 1:
+                    d1 = f" | day {(px['Close'].iloc[-1] / px['Close'].iloc[-2] - 1) * 100:+.1f}%"
+                lines.append(f"• *{r['Ticker']}* {r['Signal']} | close {r['Close']:.2f}{d1}")
 
     t1, stopped = resolved_stats(summ)
     total = int(summ[summ.iloc[:, 0] == "ALL"]["Signals"].iloc[0]) if len(summ) else 0
@@ -812,7 +820,8 @@ def run_postclose(args, settings):
             prev = json.load(open(LAST_RUN_JSON, encoding="utf-8"))
         except Exception:
             prev = []
-    msg = build_postclose_message(scan, holdings, prev, issues, breadth, warn)
+    msg = build_postclose_message(scan, holdings, prev, issues, breadth, warn,
+                                  bool(settings.get("show_portfolio")))
     with open(LAST_RUN_JSON, "w", encoding="utf-8") as f:
         json.dump((buys["Ticker"] + "|" + buys["Signal"]).tolist(), f)
 
@@ -821,7 +830,7 @@ def run_postclose(args, settings):
     if len(summ):
         print("\nSignal performance so far:\n" + summ.to_string(index=False))
     dispatch(msg, args)
-    dispatch(build_review_message(scan, log, summ), args)
+    dispatch(build_review_message(scan, log, summ, bool(settings.get("show_portfolio"))), args)
 
 
 def main():
