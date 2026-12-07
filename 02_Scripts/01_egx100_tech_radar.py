@@ -229,6 +229,9 @@ def fetch_ticker(ticker, offline=False):
 TV_CHANGE_TOLERANCE_PP = 0.5   # TradingView % change vs our implied change from the last cached close
 
 
+TOPUP_WHY = {}
+
+
 def tv_bar(ticker):
     """Latest daily bar from TradingView's scanner: open/high/low/close/volume/change%."""
     try:
@@ -250,6 +253,7 @@ def topup_one(ticker, df, exp):
         return df, False, None
     b = tv_bar(ticker)
     if not b:
+        TOPUP_WHY[ticker] = "no TV data"
         return df, False, None
     o, h, l, c, v, chg = (b[k] for k in ("open", "high", "low", "close", "volume", "change"))
     if not all(math.isfinite(x) and x > 0 for x in (o, h, l, c)):
@@ -258,8 +262,10 @@ def topup_one(ticker, df, exp):
         return df, False, None
     last = df.iloc[-1]
     if all(abs(b[k] / last[k.title()] - 1) < 1e-4 for k in ("open", "high", "low", "close")):
+        TOPUP_WHY[ticker] = "same as last bar (no trade today?)"
         return df, False, None  # identical to our last bar: no new session yet
     if abs((c / last["Close"] - 1) * 100 - chg) > TV_CHANGE_TOLERANCE_PP:
+        TOPUP_WHY[ticker] = f"change mismatch (TV {chg:.2f}% vs implied {(c / last['Close'] - 1) * 100:.2f}%)"
         return df, False, None  # not the bar that follows our last close
     row = pd.DataFrame({"Open": [o], "High": [h], "Low": [l], "Close": [c], "Volume": [v]},
                        index=[pd.Timestamp(exp)])
@@ -285,6 +291,8 @@ def apply_tv_topup(results):
         med = f"{np.median(ratios):.2f}" if ratios else "n/a"
         print(f"TV top-up for session {exp}: appended {added} bars "
               f"(median volume vs 20-day average: {med})")
+        for t, why in sorted(TOPUP_WHY.items()):
+            print(f"  not appended {t}: {why}")
     return out
 
 
