@@ -2,9 +2,17 @@ name: EGX100 Daily Radar
 
 on:
   schedule:
-    # Sunday-Thursday 13:30 UTC (15:30 Cairo in winter time; 16:30 during Egyptian DST)
+    # Pre-open plan: Sun-Thu 06:30 UTC (08:30 Cairo in winter, 09:30 during Egyptian DST)
+    - cron: "30 6 * * 0-4"
+    # Post-close scan: Sun-Thu 13:30 UTC (15:30 Cairo in winter, 16:30 during Egyptian DST)
     - cron: "30 13 * * 0-4"
   workflow_dispatch:
+    inputs:
+      mode:
+        description: "postclose = scan + Excel + alert, preopen = send the pre-open plan"
+        type: choice
+        options: [postclose, preopen]
+        default: postclose
 
 permissions:
   contents: write
@@ -30,17 +38,28 @@ jobs:
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Run radar (scan, Excel export, Telegram alert)
+      - name: Pick mode
+        id: mode
+        run: |
+          if [ "${{ github.event_name }}" = "schedule" ] && [ "${{ github.event.schedule }}" = "30 6 * * 0-4" ]; then
+            echo "mode=preopen" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "mode=${{ inputs.mode }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=postclose" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run radar
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-        run: python 02_Scripts/01_egx100_tech_radar.py
+        run: python 02_Scripts/01_egx100_tech_radar.py --mode "${{ steps.mode.outputs.mode }}"
 
       - name: Commit updated outputs
         run: |
           git config user.name "egx-radar-bot"
           git config user.email "egx-radar-bot@users.noreply.github.com"
-          git add 03_Market_Data 04_Signals_Excel
+          git add 01_Configs 03_Market_Data 04_Signals_Excel
           if git diff --cached --quiet; then
             echo "No changes to commit."
           else

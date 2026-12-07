@@ -105,3 +105,27 @@ fig.update_layout(height=560, xaxis_rangeslider_visible=False,
                   margin=dict(l=10, r=10, t=30, b=10), legend=dict(orientation="h"))
 st.plotly_chart(fig, use_container_width=True)
 st.write(f"**{ticker}** — {row['Signal']} | RSI {row['RSI14']:.1f} | Rel Vol {row['Rel_Vol']:.2f}")
+
+
+# Signal performance and data quality (written by the radar after each post-close run)
+def _sheet(name):
+    try:
+        return pd.read_excel(EXCEL, sheet_name=name)
+    except Exception:
+        return pd.DataFrame()
+
+
+with st.expander("Signal performance (logged signals vs later price action)"):
+    summ = _sheet("Performance_Summary")
+    if summ.empty:
+        st.info("No logged signals yet.")
+    else:
+        st.dataframe(summ, use_container_width=True, hide_index=True)
+        st.dataframe(_sheet("Signal_Performance"), use_container_width=True, hide_index=True)
+
+with st.expander("Data issues (no data / stale / insufficient history)"):
+    issues = _sheet("Data_Issues")
+    if issues.empty:
+        st.success("No data issues.")
+    else:
+        st.dataframe(issues, use_container_width=True, hide_index=True)

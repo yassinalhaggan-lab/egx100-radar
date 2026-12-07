@@ -1,25 +1,31 @@
 #!/usr/bin/env python3
 """
-EGX 100 Pure Technical Trading Radar OS
----------------------------------------
+EGX 100 Pure Technical Trading Radar OS  (v2)
+---------------------------------------------
 Scanner + pure pandas/numpy indicator engine + signal classifier + Excel exporter
-+ Telegram dispatcher.
++ signal log / performance tracker + Telegram dispatcher.
 
-Usage (from the project root, Windows PowerShell or Linux):
+Modes
+    --mode postclose   (default) fetch data, scan, export Excel, log signals, alert
+    --mode preopen     read the last committed scan and send the pre-open plan
+
+Examples (from the project root)
     python 02_Scripts/01_egx100_tech_radar.py
+    python 02_Scripts/01_egx100_tech_radar.py --mode preopen
+    python 02_Scripts/01_egx100_tech_radar.py --offline --no-telegram
     python 02_Scripts/01_egx100_tech_radar.py --reset-tickers
-    python 02_Scripts/01_egx100_tech_radar.py --offline        # use cached CSVs only
-    python 02_Scripts/01_egx100_tech_radar.py --no-tv --no-telegram
 
 Environment variables (optional): TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID
+Optional numeric filters live in 01_Configs/settings.json (null = off).
 """
 import argparse
+import json
 import math
 import os
 import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 
 import numpy as np
 import pandas as pd
@@ -34,13 +40,16 @@ DATA_DIR = os.path.join(ROOT, "03_Market_Data")
 OUT_DIR = os.path.join(ROOT, "04_Signals_Excel")
 TICKERS_FILE = os.path.join(CONFIG_DIR, "egx100_tickers.txt")
 HOLDINGS_FILE = os.path.join(CONFIG_DIR, "my_holdings.txt")
+SETTINGS_FILE = os.path.join(CONFIG_DIR, "settings.json")
 EXCEL_FILE = os.path.join(OUT_DIR, "EGX100_Daily_Radar.xlsx")
 SCAN_CSV = os.path.join(OUT_DIR, "EGX100_Full_Scan.csv")
+LOG_CSV = os.path.join(OUT_DIR, "signals_log.csv")
+LAST_RUN_JSON = os.path.join(OUT_DIR, "last_run_signals.json")
 for _d in (CONFIG_DIR, DATA_DIR, OUT_DIR):
     os.makedirs(_d, exist_ok=True)
 
 # --------------------------------------------------------------------------- #
-# Settings
+# Fixed rules (from the strategy spec)
 # --------------------------------------------------------------------------- #
 CAPITAL_EGP = 100000.0
 RISK_PER_TRADE_PCT = 0.015
@@ -48,18 +57,36 @@ ATR_SL_MULT = 1.5
 T1_R, T2_R = 1.5, 3.0
 EXIT_OVERRIDES_BUY = True
 MAX_TELEGRAM_SETUPS = 10
+BUYS = ["BREAKOUT BUY", "HIDDEN GEM", "PULLBACK ENTRY"]
+BUY_ORDER = {"BREAKOUT BUY": 0, "PULLBACK ENTRY": 1, "HIDDEN GEM": 2}
 
-# Default list. EGX 100 membership changes; verify against the official index
-# constituents and edit 01_Configs/egx100_tickers.txt (or pass --reset-tickers
-# after editing this list).
+# Optional filters. null = disabled. Fill in 01_Configs/settings.json.
+DEFAULT_SETTINGS = {
+    "_help": {
+        "min_avg_value_egp": "Exclude buys whose 20-day average traded value (EGP) is below this. null = off",
+        "max_adv_pct": "Cap shares at this percent of 20-day average daily volume. null = off",
+        "round_trip_cost_pct": "Round-trip commission+slippage as a fraction of entry (0.004 = 0.4%). null = 0",
+        "regime_min_breadth_pct": "Suppress buys when percent of scanned stocks above EMA50 is below this. null = off",
+        "max_gap_pct": "Pre-open plan: skip a setup if the open gaps more than this percent from entry. null = not shown",
+        "preopen_max_setups": "How many setups the pre-open message lists",
+    },
+    "min_avg_value_egp": None,
+    "max_adv_pct": None,
+    "round_trip_cost_pct": None,
+    "regime_min_breadth_pct": None,
+    "max_gap_pct": None,
+    "preopen_max_setups": 5,
+}
+
+# Default list = EGX 100 constituents per investing.com (copy of 19 Sep 2026) with
+# tickers taken from stockanalysis / egxbot. The last 15 are unverified guesses;
+# any that return no data appear in the Data_Issues sheet. Verify on TradingView.
 DEFAULT_TICKERS = """
-COMI HRHO TMGH EKHO ABUK MFPC SWDY ORAS ETEL EAST FWRY PHDC ESRS ORWE JUFO EFIH
-CLHO ISPH ADIB CIEB HELI EMFD ORHD AMOC SKPC MNHD OCDI SUGR EGAL DSCW MCQE AUTO
-CCAP EFID PHAR BINV GBCO TALM EGCH KZPC RAYA RMDA ACGC ALCN ARAB ATQA AIND BTFH
-CANA CSAG DCRC DOMT EGTS EIOD ELKA ELSH EXPA FAIT FAITA GDWA GGCC GPPL ICFC IFAP
-IRON ISMA KABO LCSW MASR MEPA MICH MILS MOIL MPCI MPRC MTIE NAHO NCCW NIPH OFH
-OIH ORPE PACH PRDC PRMH RACC RTVC SAUD SCEM SDTI SPMD SVCE TANM UEGC UNIP ZMID
-UBEE WCDF SCTS MCRO AXPH AALR AMER DAPH
+COMI EGTS VLMR VLMRA ELEC ETEL HRHO MPRC OCDI PHDC SKPC SVCE SWDY TMGH GBCO CSAG ENGC HDBK HELI KABO
+ORWE POUL RAYA ZMID ABUK MBSC MCQE AMOC CIEB NIPH EAST PHAR SCEM EXPA ALCN AMER AMIA ATQA BTFH DSCW
+EGAL GPPL JUFO MPCI ORHD OIH SDTI ADIB ARCC ORAS EMFD ARAB CLHO EFID MFPC MTIE ISPH CNFN FWRY RMDA
+OFH ISMQ PRDC EFIH MCRO TAQA VALU BONY GOUR CCAP MASR ELKA ASPI COSG ELSH MPCO NCCW PRCL ZEOT DAPH
+UEGC ASCM EHDR ETRS ISMA LCSW UNIP KZPC OBRI SIPC ICFC ATLC GDWA ACTF MEPA
 """.split()
 
 
@@ -80,16 +107,76 @@ def write_default_tickers():
         f.write("\n".join(DEFAULT_TICKERS) + "\n")
 
 
+def _clean(t):
+    return t.strip().upper().replace(".CA", "")
+
+
 def read_list(path):
-    if not os.path.exists(path):
-        return []
+    """One ticker per line; text after '#' ignored; extra tokens ignored."""
     out = []
-    with open(path, encoding="utf-8") as f:
-        for line in f:
-            t = line.split("#")[0].strip().upper().replace(".CA", "")
-            if t:
-                out.append(t)
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                parts = line.split("#")[0].split()
+                if parts:
+                    out.append(_clean(parts[0]))
     return _dedupe(out)
+
+
+def read_holdings(path=HOLDINGS_FILE):
+    """Returns {ticker: entry_price or None}. Line format: 'COMI' or 'COMI 85.5'."""
+    out = {}
+    if os.path.exists(path):
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                parts = line.split("#")[0].split()
+                if not parts:
+                    continue
+                entry = None
+                if len(parts) > 1:
+                    try:
+                        entry = float(parts[1].replace(",", ""))
+                    except ValueError:
+                        entry = None
+                out[_clean(parts[0])] = entry
+    return out
+
+
+def load_settings():
+    s = dict(DEFAULT_SETTINGS)
+    if os.path.exists(SETTINGS_FILE):
+        try:
+            with open(SETTINGS_FILE, encoding="utf-8") as f:
+                s.update(json.load(f))
+        except Exception as e:
+            print(f"settings.json unreadable ({e}) — using defaults.")
+    else:
+        with open(SETTINGS_FILE, "w", encoding="utf-8") as f:
+            json.dump(DEFAULT_SETTINGS, f, indent=2, ensure_ascii=False)
+    return s
+
+
+# --------------------------------------------------------------------------- #
+# Trading calendar helpers (warn-only; holidays are not known)
+# --------------------------------------------------------------------------- #
+def cairo_now():
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("Africa/Cairo"))
+    except Exception:
+        return datetime.now(timezone.utc) + timedelta(hours=2)
+
+
+def expected_last_session():
+    """Most recent Sun-Thu session whose data should already be published."""
+    now = cairo_now()
+    d = now.date()
+    trading = lambda x: x.weekday() in (6, 0, 1, 2, 3)  # Sun..Thu
+    if trading(d) and (now.hour, now.minute) < (15, 30):
+        d -= timedelta(days=1)
+    while not trading(d):
+        d -= timedelta(days=1)
+    return d
 
 
 # --------------------------------------------------------------------------- #
@@ -124,7 +211,7 @@ def fetch_ticker(ticker, offline=False):
             df = df[~df.index.duplicated(keep="last")].dropna(subset=["Close"])
             df.to_csv(csv_path(ticker))
             return ticker, df, "live"
-    except Exception as e:  # network / symbol errors
+    except Exception as e:
         print(f"  ! {ticker}: download failed ({e})")
     return ticker, load_cached(ticker), "cache"
 
@@ -140,32 +227,29 @@ def add_indicators(df):
     df["EMA50"] = c.ewm(span=50, adjust=False).mean()
     df["EMA200"] = c.ewm(span=200, adjust=False).mean()
 
-    # Wilder RSI(14)
     d = c.diff()
     gain, loss = d.clip(lower=0), (-d).clip(lower=0)
     ag = gain.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
     al = loss.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
-    rs = ag / al.replace(0, np.nan)
-    rsi = 100 - 100 / (1 + rs)
+    rsi = 100 - 100 / (1 + ag / al.replace(0, np.nan))
     rsi[(al == 0) & ag.notna()] = 100.0
     df["RSI14"] = rsi
 
-    # MACD(12, 26, 9)
     macd = c.ewm(span=12, adjust=False).mean() - c.ewm(span=26, adjust=False).mean()
     sig = macd.ewm(span=9, adjust=False).mean()
     df["MACD"], df["MACD_Signal"], df["MACD_Hist"] = macd, sig, macd - sig
 
-    # ATR(14), Wilder
     pc = c.shift(1)
     tr = pd.concat([h - l, (h - pc).abs(), (l - pc).abs()], axis=1).max(axis=1)
     df["ATR14"] = tr.ewm(alpha=1 / 14, adjust=False, min_periods=14).mean()
 
-    # OBV, relative volume, prior 20-day structure
     df["OBV"] = (np.sign(c.diff()).fillna(0) * v).cumsum()
     df["OBV_MA20"] = df["OBV"].rolling(20).mean()
     df["Rel_Vol"] = v / v.rolling(20).mean().shift(1).replace(0, np.nan)
     df["High_20"] = h.rolling(20).max().shift(1)
     df["Low_20"] = l.rolling(20).min().shift(1)
+    df["Avg_Vol20"] = v.rolling(20).mean()
+    df["Avg_Val20"] = (c * v).rolling(20).mean()
     return df
 
 
@@ -173,14 +257,13 @@ def add_indicators(df):
 # Signal classification
 # --------------------------------------------------------------------------- #
 def classify(df):
-    """Classify the latest bar. Returns (signal, reasons list, flags dict)."""
+    """Classify the latest bar. Returns (signal, notes list, flags dict)."""
     r, p = df.iloc[-1], df.iloc[-2]
     need = ["EMA20", "EMA50", "EMA200", "RSI14", "ATR14", "High_20", "Rel_Vol", "OBV_MA20"]
     if r[need].isna().any():
         return "INSUFFICIENT DATA", [], {}
 
     close, rsi = r["Close"], r["RSI14"]
-
     breakout = (close > r["High_20"] and r["Rel_Vol"] >= 1.5 and close > r["EMA50"]
                 and 50 <= rsi <= 72)
     hidden = (r["OBV"] > r["OBV_MA20"] and close > r["EMA200"]
@@ -216,7 +299,26 @@ def classify(df):
     return "HOLD / WATCH", [], {}
 
 
-def build_row(ticker, df, source):
+def levels(entry, atr, settings, avg_vol20=None):
+    """ATR stop, R-multiple targets and position sizing (with optional cost / ADV cap)."""
+    if not (math.isfinite(atr) and atr > 0 and entry > 0):
+        return {}
+    sl = entry - ATR_SL_MULT * atr
+    risk = entry - sl
+    cost = (settings.get("round_trip_cost_pct") or 0.0) * entry
+    shares = min((CAPITAL_EGP * RISK_PER_TRADE_PCT) // (risk + cost), CAPITAL_EGP // entry)
+    cap = settings.get("max_adv_pct")
+    if cap and avg_vol20 and math.isfinite(avg_vol20):
+        shares = min(shares, int(avg_vol20 * cap / 100.0))
+    shares = int(max(shares, 0))
+    return {
+        "Entry": entry, "Stop_Loss": sl, "Risk_Per_Share": risk,
+        "Target_1": entry + T1_R * risk, "Target_2": entry + T2_R * risk,
+        "Rec_Shares": shares, "Position_EGP": shares * entry,
+    }
+
+
+def build_row(ticker, df, source, settings):
     d = add_indicators(df)
     sig, notes, _ = classify(d)
     r = d.iloc[-1]
@@ -228,23 +330,16 @@ def build_row(ticker, df, source):
         "EMA20": r["EMA20"], "EMA50": r["EMA50"], "EMA200": r["EMA200"],
         "RSI14": r["RSI14"], "MACD_Hist": r["MACD_Hist"], "ATR14": atr,
         "Rel_Vol": r["Rel_Vol"], "High_20": r["High_20"], "Low_20": r["Low_20"],
+        "Avg_Val20": r["Avg_Val20"],
         "OBV_vs_MA20": "Above" if r["OBV"] > r["OBV_MA20"] else "Below",
         "Data_Source": source,
     }
-    if math.isfinite(atr) and atr > 0:
-        sl = entry - ATR_SL_MULT * atr
-        risk = entry - sl
-        shares = int(min((CAPITAL_EGP * RISK_PER_TRADE_PCT) // risk, CAPITAL_EGP // entry))
-        row.update({
-            "Entry": entry, "Stop_Loss": sl, "Risk_Per_Share": risk,
-            "Target_1": entry + T1_R * risk, "Target_2": entry + T2_R * risk,
-            "Rec_Shares": max(shares, 0), "Position_EGP": max(shares, 0) * entry,
-        })
+    row.update(levels(entry, atr, settings, r["Avg_Vol20"]))
     return row
 
 
 # --------------------------------------------------------------------------- #
-# TradingView consensus filter
+# Filters: TradingView consensus, liquidity, market regime
 # --------------------------------------------------------------------------- #
 def tv_recommendation(ticker):
     try:
@@ -258,16 +353,138 @@ def tv_recommendation(ticker):
 
 
 def apply_tv_filter(scan):
-    scan["TV_Reco"] = ""
-    scan["TV_Filter"] = ""
-    buy_mask = scan["Signal"].isin(["BREAKOUT BUY", "HIDDEN GEM", "PULLBACK ENTRY"])
-    for i in scan.index[buy_mask]:
+    for i in scan.index[scan["Signal"].isin(BUYS)]:
         reco = tv_recommendation(scan.at[i, "Ticker"])
         scan.at[i, "TV_Reco"] = reco
         # Fail only on an explicit bearish consensus; N/A (unavailable) passes.
         scan.at[i, "TV_Filter"] = "FAIL" if reco in ("SELL", "STRONG_SELL") else "PASS"
         time.sleep(0.3)
     return scan
+
+
+def apply_liquidity_and_regime(scan, settings):
+    thr = settings.get("min_avg_value_egp")
+    if thr is None:
+        scan["Liquidity_Flag"] = "OFF"
+    else:
+        scan["Liquidity_Flag"] = np.where(scan["Avg_Val20"].fillna(0) >= thr, "PASS", "FAIL")
+    ok = scan[scan["EMA50"].notna()]
+    breadth = float((ok["Close"] > ok["EMA50"]).mean() * 100) if len(ok) else float("nan")
+    rthr = settings.get("regime_min_breadth_pct")
+    if rthr is None or not math.isfinite(breadth):
+        scan["Regime"] = "OFF"
+    else:
+        scan["Regime"] = "PASS" if breadth >= rthr else "FAIL"
+    return scan, breadth
+
+
+def eligible_buys(scan):
+    m = scan["Signal"].isin(BUYS)
+    for col in ("TV_Filter", "Liquidity_Flag", "Regime"):
+        if col in scan:
+            m &= scan[col] != "FAIL"
+    return scan[m]
+
+
+def rank_buys(df):
+    if not len(df):
+        return df
+    return (df.assign(_o=df["Signal"].map(BUY_ORDER), _v=df["Rel_Vol"].fillna(0))
+              .sort_values(["_o", "_v"], ascending=[True, False]).drop(columns=["_o", "_v"]))
+
+
+# --------------------------------------------------------------------------- #
+# Data quality
+# --------------------------------------------------------------------------- #
+def data_issues(scan, missing):
+    rows = [{"Ticker": t, "Issue": "NO_DATA", "Detail": "no price history returned"} for t in missing]
+    if len(scan):
+        ref = scan["Date"].max()
+        for _, r in scan[scan["Signal"] == "INSUFFICIENT DATA"].iterrows():
+            rows.append({"Ticker": r["Ticker"], "Issue": "INSUFFICIENT_DATA",
+                         "Detail": "not enough history for indicators"})
+        for _, r in scan[scan["Date"] < ref].iterrows():
+            rows.append({"Ticker": r["Ticker"], "Issue": "STALE",
+                         "Detail": f"last bar {r['Date']} vs latest {ref}"})
+    return pd.DataFrame(rows, columns=["Ticker", "Issue", "Detail"])
+
+
+def freshness_warning(scan):
+    if not len(scan):
+        return ""
+    latest = pd.to_datetime(scan["Date"].max()).date()
+    exp = expected_last_session()
+    if latest < exp:
+        return (f"WARNING: latest price bar is {latest}, expected session {exp} "
+                f"(market holiday or data-provider delay). Signals use older data.")
+    return ""
+
+
+# --------------------------------------------------------------------------- #
+# Signal log + performance tracking
+# --------------------------------------------------------------------------- #
+LOG_COLS = ["Date", "Ticker", "Signal", "Entry", "Stop_Loss", "Target_1", "Target_2"]
+
+
+def update_signal_log(buys):
+    old = pd.read_csv(LOG_CSV) if os.path.exists(LOG_CSV) else pd.DataFrame(columns=LOG_COLS)
+    new = buys[LOG_COLS] if len(buys) else pd.DataFrame(columns=LOG_COLS)
+    log = pd.concat([old, new], ignore_index=True)
+    log = log.drop_duplicates(subset=["Date", "Ticker", "Signal"], keep="first")
+    log.to_csv(LOG_CSV, index=False)
+    return log
+
+
+def evaluate_log(log):
+    """Walk each logged signal forward over cached bars (after the signal date).
+    Same-bar SL and target -> SL is assumed first (conservative)."""
+    rows = []
+    for r in log.itertuples(index=False):
+        px = load_cached(r.Ticker)
+        status, bars, last_close = "NO_DATA", 0, np.nan
+        if px is not None:
+            fwd = px[px.index > pd.Timestamp(r.Date)]
+            status, t1_done = "OPEN", False
+            for _, bar in fwd.iterrows():
+                bars += 1
+                sl, t1, t2 = bar["Low"] <= r.Stop_Loss, bar["High"] >= r.Target_1, bar["High"] >= r.Target_2
+                if not t1_done:
+                    if sl:
+                        status = "STOPPED"; break
+                    if t2:
+                        status = "T2_HIT"; break
+                    if t1:
+                        t1_done, status = True, "T1_HIT"
+                else:
+                    if sl:
+                        status = "T1_THEN_SL"; break
+                    if t2:
+                        status = "T2_HIT"; break
+            if len(fwd):
+                last_close = float(fwd["Close"].iloc[-1])
+        rows.append({**r._asdict(), "Status": status, "Bars_Since": bars, "Last_Close": last_close})
+    detail = pd.DataFrame(rows)
+    cols = ["Signal", "Signals", "Stopped", "Reached_T1", "Reached_T2", "Still_Running", "No_Data"]
+    if not len(detail):
+        return detail, pd.DataFrame(columns=cols)
+
+    def summarize(g):
+        s = g["Status"]
+        return pd.Series({
+            "Signals": len(g),
+            "Stopped": int((s == "STOPPED").sum()),
+            "Reached_T1": int(s.isin(["T1_HIT", "T1_THEN_SL", "T2_HIT"]).sum()),
+            "Reached_T2": int((s == "T2_HIT").sum()),
+            "Still_Running": int(s.isin(["OPEN", "T1_HIT"]).sum()),
+            "No_Data": int((s == "NO_DATA").sum()),
+        })
+
+    out = []
+    for name, g in list(detail.groupby("Signal")) + [("ALL", detail)]:
+        row = summarize(g).to_dict()
+        row["Signal"] = name
+        out.append(row)
+    return detail, pd.DataFrame(out)[cols]
 
 
 # --------------------------------------------------------------------------- #
@@ -277,58 +494,69 @@ FILLS = {
     "BREAKOUT BUY": "C6EFCE", "HIDDEN GEM": "DDEBF7", "PULLBACK ENTRY": "FFF2CC",
     "EXIT / TAKE PROFIT": "F8CBAD", "HOLD / WATCH": "FFFFFF", "INSUFFICIENT DATA": "D9D9D9",
 }
-COLS = ["Ticker", "Date", "Signal", "Notes", "TV_Reco", "TV_Filter", "Close", "Entry",
-        "Stop_Loss", "Target_1", "Target_2", "Rec_Shares", "Position_EGP",
-        "Risk_Per_Share", "RSI14", "Rel_Vol", "ATR14", "EMA20", "EMA50", "EMA200",
-        "MACD_Hist", "High_20", "Low_20", "OBV_vs_MA20", "Data_Source"]
+COLS = ["Ticker", "Date", "Signal", "Notes", "TV_Reco", "TV_Filter", "Liquidity_Flag", "Regime",
+        "Close", "Entry", "Stop_Loss", "Target_1", "Target_2", "Rec_Shares", "Position_EGP",
+        "Risk_Per_Share", "RSI14", "Rel_Vol", "ATR14", "Avg_Val20", "EMA20", "EMA50", "EMA200",
+        "MACD_Hist", "High_20", "Low_20", "OBV_vs_MA20", "Data_Source",
+        "My_Entry", "PnL_%", "My_SL", "My_T1", "My_T2"]
 
 
-def _write_sheet(wb_writer, name, df):
+def _write_sheet(xw, name, df, cols=None, color_by_signal=True):
     from openpyxl.styles import Alignment, Font, PatternFill
     from openpyxl.utils import get_column_letter
 
-    cols = [c for c in COLS if c in df.columns]
+    cols = [c for c in (cols or list(df.columns)) if c in df.columns]
     out = df[cols].copy() if len(df) else pd.DataFrame(columns=cols)
-    out.to_excel(wb_writer, sheet_name=name, index=False)
-    ws = wb_writer.sheets[name]
+    out.to_excel(xw, sheet_name=name, index=False)
+    ws = xw.sheets[name]
     head_fill = PatternFill("solid", fgColor="1F3864")
     for cell in ws[1]:
         cell.font = Font(bold=True, color="FFFFFF")
         cell.fill = head_fill
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
-    sig_idx = cols.index("Signal") + 1
+    sig_idx = cols.index("Signal") if (color_by_signal and "Signal" in cols) else None
     for row in ws.iter_rows(min_row=2):
-        color = FILLS.get(str(row[sig_idx - 1].value))
-        if color:
-            fill = PatternFill("solid", fgColor=color)
-            for cell in row:
-                cell.fill = fill
+        if sig_idx is not None:
+            color = FILLS.get(str(row[sig_idx].value))
+            if color:
+                fill = PatternFill("solid", fgColor=color)
+                for cell in row:
+                    cell.fill = fill
         for cell in row:
             if isinstance(cell.value, float):
                 cell.number_format = "#,##0.00"
     for j, col in enumerate(cols, start=1):
-        width = max(len(col), *(len(str(v)) for v in out[col].head(200))) if len(out) else len(col)
+        width = max([len(col)] + [len(str(v)) for v in out[col].head(200)]) if len(out) else len(col)
         ws.column_dimensions[get_column_letter(j)].width = min(max(width + 2, 10), 40)
     ws.freeze_panes = "B2"
     if len(out):
         ws.auto_filter.ref = ws.dimensions
 
 
-def export_excel(scan, holdings):
-    prio = {"EXIT / TAKE PROFIT": 0, "BREAKOUT BUY": 1, "PULLBACK ENTRY": 2, "HIDDEN GEM": 3}
-    buys = scan[scan["Signal"].isin(["BREAKOUT BUY", "HIDDEN GEM", "PULLBACK ENTRY"])]
-    if "TV_Filter" in buys:
-        buys = buys[buys["TV_Filter"] != "FAIL"]
+def holdings_view(scan, holdings):
+    h = scan[scan["Ticker"].isin(holdings)].copy()
+    h["My_Entry"] = h["Ticker"].map(holdings)
+    has = h["My_Entry"].notna()
+    h.loc[has, "PnL_%"] = (h.loc[has, "Close"] / h.loc[has, "My_Entry"] - 1) * 100
+    for i in h.index[has]:
+        atr = h.at[i, "ATR14"]
+        lv = levels(float(h.at[i, "My_Entry"]), float(atr), {}) if pd.notna(atr) else {}
+        h.at[i, "My_SL"] = lv.get("Stop_Loss", np.nan)
+        h.at[i, "My_T1"] = lv.get("Target_1", np.nan)
+        h.at[i, "My_T2"] = lv.get("Target_2", np.nan)
+    return h
+
+
+def export_excel(scan, holdings, issues, detail, summ):
     exits_h = scan[(scan["Signal"] == "EXIT / TAKE PROFIT") & scan["Ticker"].isin(holdings)]
-    act = pd.concat([exits_h, buys])
-    if len(act):
-        act = act.assign(_p=act["Signal"].map(prio), _v=act["Rel_Vol"].fillna(0))
-        act = act.sort_values(["_p", "_v"], ascending=[True, False]).drop(columns=["_p", "_v"])
-    hold = scan[scan["Ticker"].isin(holdings)]
+    act = pd.concat([exits_h, rank_buys(eligible_buys(scan))])
     with pd.ExcelWriter(EXCEL_FILE, engine="openpyxl") as xw:
-        _write_sheet(xw, "Actionable_Signals", act)
-        _write_sheet(xw, "My_Holdings_Monitor", hold)
-        _write_sheet(xw, "Full_EGX100_Scan", scan)
+        _write_sheet(xw, "Actionable_Signals", act, COLS)
+        _write_sheet(xw, "My_Holdings_Monitor", holdings_view(scan, holdings), COLS)
+        _write_sheet(xw, "Full_EGX100_Scan", scan, COLS)
+        _write_sheet(xw, "Data_Issues", issues, color_by_signal=False)
+        _write_sheet(xw, "Signal_Performance", detail, color_by_signal=False)
+        _write_sheet(xw, "Performance_Summary", summ, color_by_signal=False)
     scan.to_csv(SCAN_CSV, index=False)
     return act
 
@@ -336,32 +564,80 @@ def export_excel(scan, holdings):
 # --------------------------------------------------------------------------- #
 # Telegram
 # --------------------------------------------------------------------------- #
-def build_message(scan, holdings):
-    today = datetime.now().strftime("%Y-%m-%d")
-    lines = [f"*EGX100 Radar — {today}*"]
+def _fmt_setup(r):
+    return (f"• *{r['Ticker']}* — {r['Signal']}\n"
+            f"  Entry {r['Entry']:.2f} | SL {r['Stop_Loss']:.2f} | "
+            f"T1 {r['Target_1']:.2f} | T2 {r['Target_2']:.2f} | Shares {int(r['Rec_Shares'])}")
+
+
+def build_postclose_message(scan, holdings, prev_keys, issues, breadth, warn):
+    lines = [f"*EGX100 Radar — data as of {scan['Date'].max()}*"]
+    if warn:
+        lines += ["", warn]
     ex = scan[(scan["Signal"] == "EXIT / TAKE PROFIT") & scan["Ticker"].isin(holdings)]
-    lines.append("")
-    lines.append("*PORTFOLIO EXIT ALERTS*")
+    lines += ["", "*PORTFOLIO EXIT ALERTS*"]
     if len(ex):
         for _, r in ex.iterrows():
             lines.append(f"• *{r['Ticker']}* close {r['Close']:.2f} | RSI {r['RSI14']:.0f} | {r['Notes']}")
     else:
         lines.append("None")
-    buys = scan[scan["Signal"].isin(["BREAKOUT BUY", "HIDDEN GEM", "PULLBACK ENTRY"])]
-    if "TV_Filter" in buys:
-        buys = buys[buys["TV_Filter"] != "FAIL"]
-    order = {"BREAKOUT BUY": 0, "PULLBACK ENTRY": 1, "HIDDEN GEM": 2}
-    buys = buys.assign(_o=buys["Signal"].map(order)).sort_values(["_o", "Rel_Vol"], ascending=[True, False])
-    lines += ["", "*TOP BUY SETUPS*"]
-    if len(buys):
-        for _, r in buys.head(MAX_TELEGRAM_SETUPS).iterrows():
-            lines.append(
-                f"• *{r['Ticker']}* — {r['Signal']}\n"
-                f"  Entry {r['Entry']:.2f} | SL {r['Stop_Loss']:.2f} | "
-                f"T1 {r['Target_1']:.2f} | T2 {r['Target_2']:.2f} | Shares {int(r['Rec_Shares'])}"
-            )
+
+    buys = rank_buys(eligible_buys(scan))
+    keys = buys["Ticker"] + "|" + buys["Signal"]
+    is_new = ~keys.isin(prev_keys)
+    new, cont = buys[is_new.values], buys[~is_new.values]
+    lines += ["", f"*NEW BUY SETUPS ({len(new)})*"]
+    if len(new):
+        lines += [_fmt_setup(r) for _, r in new.head(MAX_TELEGRAM_SETUPS).iterrows()]
     else:
         lines.append("None")
+    if len(cont):
+        lines += ["", f"Still active ({len(cont)}): " + ", ".join(cont["Ticker"].head(30))]
+    if math.isfinite(breadth):
+        lines += ["", f"Breadth: {breadth:.0f}% of scanned stocks above EMA50"]
+    if len(issues):
+        names = ", ".join(issues["Ticker"].drop_duplicates().head(15))
+        lines.append(f"Data issues: {issues['Ticker'].nunique()} tickers ({names})")
+    return "\n".join(lines)
+
+
+def trigger_text(r):
+    s = r["Signal"]
+    if s == "BREAKOUT BUY":
+        return f"Trigger: holds above {r['High_20']:.2f} with relative volume >= 1.5"
+    if s == "PULLBACK ENTRY":
+        return f"Trigger: entry near EMA20 {r['EMA20']:.2f}; fails on a close below EMA50 {r['EMA50']:.2f}"
+    return "Quiet accumulation: no volume trigger, entry near last close"
+
+
+def build_preopen_message(scan, holdings, settings, warn):
+    lines = [f"*EGX100 Pre-open plan — based on close of {scan['Date'].max()}*"]
+    if warn:
+        lines += ["", warn]
+    hv = holdings_view(scan, holdings)
+    lines += ["", "*PORTFOLIO*"]
+    if len(hv):
+        for _, r in hv.iterrows():
+            extra = ""
+            if pd.notna(r.get("My_Entry")):
+                extra = (f" | P&L {r['PnL_%']:+.1f}% | SL {r['My_SL']:.2f} | "
+                         f"T1 {r['My_T1']:.2f} | T2 {r['My_T2']:.2f}")
+            flag = "  *EXIT SIGNAL*" if r["Signal"] == "EXIT / TAKE PROFIT" else ""
+            lines.append(f"• *{r['Ticker']}* {r['Signal']}{flag}\n"
+                         f"  Close {r['Close']:.2f} | EMA20 {r['EMA20']:.2f} | EMA50 {r['EMA50']:.2f}{extra}")
+    else:
+        lines.append("No holdings listed")
+
+    buys = rank_buys(eligible_buys(scan)).head(int(settings.get("preopen_max_setups") or 5))
+    lines += ["", f"*TOP SETUPS ({len(buys)})*"]
+    if len(buys):
+        for _, r in buys.iterrows():
+            lines.append(_fmt_setup(r) + f"\n  {trigger_text(r)}")
+    else:
+        lines.append("None")
+    lines += ["", "Re-size shares from your actual entry price."]
+    if settings.get("max_gap_pct") is not None:
+        lines.append(f"Skip a setup if the open gaps more than {settings['max_gap_pct']}% from its entry.")
     return "\n".join(lines)
 
 
@@ -385,26 +661,35 @@ def send_telegram(text):
     return False
 
 
-# --------------------------------------------------------------------------- #
-# Main
-# --------------------------------------------------------------------------- #
-def main():
-    ap = argparse.ArgumentParser(description="EGX 100 Pure Technical Trading Radar")
-    ap.add_argument("--reset-tickers", action="store_true", help="restore default ticker list")
-    ap.add_argument("--offline", action="store_true", help="use cached CSVs only")
-    ap.add_argument("--no-tv", action="store_true", help="skip TradingView consensus filter")
-    ap.add_argument("--no-telegram", action="store_true", help="skip Telegram alert")
-    args = ap.parse_args()
+def dispatch(text, args):
+    if args.no_telegram:
+        print("\n--- message (Telegram skipped) ---\n" + text)
+    else:
+        send_telegram(text)
 
+
+# --------------------------------------------------------------------------- #
+# Modes
+# --------------------------------------------------------------------------- #
+def run_preopen(args, settings):
+    if not os.path.exists(SCAN_CSV):
+        sys.exit("No previous scan found — run the post-close mode first.")
+    scan = pd.read_csv(SCAN_CSV)
+    holdings = read_holdings()
+    msg = build_preopen_message(scan, holdings, settings, freshness_warning(scan))
+    dispatch(msg, args)
+
+
+def run_postclose(args, settings):
     if args.reset_tickers or not os.path.exists(TICKERS_FILE):
         write_default_tickers()
         print(f"Ticker list written: {len(DEFAULT_TICKERS)} tickers.")
     if not os.path.exists(HOLDINGS_FILE):
         with open(HOLDINGS_FILE, "w", encoding="utf-8") as f:
-            f.write("# One ticker per line (no .CA), e.g. COMI\n")
+            f.write("# One ticker per line, optional entry price: COMI 85.5\n")
 
-    tickers, holdings = read_list(TICKERS_FILE), read_list(HOLDINGS_FILE)
-    all_t = _dedupe(tickers + holdings)
+    holdings = read_holdings()
+    all_t = _dedupe(read_list(TICKERS_FILE) + list(holdings))
     print(f"Scanning {len(all_t)} tickers ({'offline' if args.offline else 'yfinance'})...")
 
     with ThreadPoolExecutor(max_workers=6) as ex:
@@ -416,24 +701,56 @@ def main():
             missing.append(t)
             continue
         try:
-            rows.append(build_row(t, df, src))
+            rows.append(build_row(t, df, src, settings))
         except Exception as e:
             print(f"  ! {t}: {e}")
             missing.append(t)
     if not rows:
         sys.exit("No data available — nothing to export.")
-    if missing:
-        print(f"No usable data for {len(missing)}: {', '.join(missing)}")
 
     scan = pd.DataFrame(rows)
+    scan["TV_Reco"], scan["TV_Filter"] = "", ""
     if not args.no_tv and not args.offline:
         scan = apply_tv_filter(scan)
-    act = export_excel(scan, holdings)
-    print(f"Excel: {EXCEL_FILE}  |  actionable rows: {len(act)}")
-    print(scan["Signal"].value_counts().to_string())
+    scan, breadth = apply_liquidity_and_regime(scan, settings)
+    issues = data_issues(scan, missing)
+    warn = freshness_warning(scan)
 
-    if not args.no_telegram:
-        send_telegram(build_message(scan, holdings))
+    buys = eligible_buys(scan)
+    log = update_signal_log(buys)
+    detail, summ = evaluate_log(log)
+    act = export_excel(scan, holdings, issues, detail, summ)
+
+    prev = []
+    if os.path.exists(LAST_RUN_JSON):
+        try:
+            prev = json.load(open(LAST_RUN_JSON, encoding="utf-8"))
+        except Exception:
+            prev = []
+    msg = build_postclose_message(scan, holdings, prev, issues, breadth, warn)
+    with open(LAST_RUN_JSON, "w", encoding="utf-8") as f:
+        json.dump((buys["Ticker"] + "|" + buys["Signal"]).tolist(), f)
+
+    print(f"Excel: {EXCEL_FILE}  |  actionable rows: {len(act)}  |  data issues: {len(issues)}")
+    print(scan["Signal"].value_counts().to_string())
+    if len(summ):
+        print("\nSignal performance so far:\n" + summ.to_string(index=False))
+    dispatch(msg, args)
+
+
+def main():
+    ap = argparse.ArgumentParser(description="EGX 100 Pure Technical Trading Radar")
+    ap.add_argument("--mode", choices=["postclose", "preopen"], default="postclose")
+    ap.add_argument("--reset-tickers", action="store_true", help="restore default ticker list")
+    ap.add_argument("--offline", action="store_true", help="use cached CSVs only")
+    ap.add_argument("--no-tv", action="store_true", help="skip TradingView consensus filter")
+    ap.add_argument("--no-telegram", action="store_true", help="print instead of sending")
+    args = ap.parse_args()
+    settings = load_settings()
+    if args.mode == "preopen":
+        run_preopen(args, settings)
+    else:
+        run_postclose(args, settings)
 
 
 if __name__ == "__main__":
