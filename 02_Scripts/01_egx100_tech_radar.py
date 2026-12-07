@@ -225,6 +225,98 @@ def fetch_ticker(ticker, offline=False):
 
 
 # --------------------------------------------------------------------------- #
+# Own data collection: TradingView snapshots, kept so they can be audited against Yahoo
+# --------------------------------------------------------------------------- #
+COLLECT_DIR = os.path.join(DATA_DIR, "_collected")
+SNAP_CSV = os.path.join(COLLECT_DIR, "tv_snapshots.csv")        # every TV bar we used
+COMPARE_CSV = os.path.join(COLLECT_DIR, "tv_vs_yahoo.csv")      # TV bar vs Yahoo's later bar
+SNAP_COLS = ["Date", "Ticker", "Open", "High", "Low", "Close", "Volume", "TV_Change"]
+COMPARE_SUMMARY = {}
+os.makedirs(COLLECT_DIR, exist_ok=True)
+
+
+def collected_path(ticker):
+    return os.path.join(COLLECT_DIR, f"{ticker}.csv")
+
+
+def load_collected(ticker):
+    p = collected_path(ticker)
+    if not os.path.exists(p):
+        return None
+    try:
+        df = pd.read_csv(p, index_col=0, parse_dates=True)
+        return df if len(df) else None
+    except Exception:
+        return None
+
+
+def save_snapshots(rows):
+    """Append TV bars to the snapshot log (one row per date+ticker)."""
+    if not rows:
+        return
+    new = pd.DataFrame(rows, columns=SNAP_COLS)
+    old = pd.read_csv(SNAP_CSV) if os.path.exists(SNAP_CSV) else pd.DataFrame(columns=SNAP_COLS)
+    both = pd.concat([old, new]).drop_duplicates(["Date", "Ticker"], keep="last")
+    both.sort_values(["Date", "Ticker"]).to_csv(SNAP_CSV, index=False)
+
+
+def collect_unlisted(ticker, df_yahoo, bar, exp):
+    """Tickers Yahoo has no data for: build our own daily history from TradingView, one
+    bar per session. Returns the collected frame (possibly short) or None."""
+    df = load_collected(ticker)
+    if bar and all(math.isfinite(bar[k]) and bar[k] > 0 for k in ("open", "high", "low", "close")):
+        ok_ohlc = bar["high"] >= max(bar["open"], bar["close"]) - 1e-9 and bar["low"] <= min(bar["open"], bar["close"]) + 1e-9
+        d = pd.Timestamp(exp)
+        fresh = df is None or d > df.index[-1]
+        same = df is not None and all(abs(bar[k] / df.iloc[-1][k.title()] - 1) < 1e-4
+                                      for k in ("open", "high", "low", "close"))
+        coherent = df is None or abs((bar["close"] / df.iloc[-1]["Close"] - 1) * 100 - bar["change"]) <= TV_CHANGE_TOLERANCE_PP
+        if ok_ohlc and fresh and not same and coherent:
+            row = pd.DataFrame({"Open": [bar["open"]], "High": [bar["high"]], "Low": [bar["low"]],
+                                "Close": [bar["close"]], "Volume": [bar["volume"]]}, index=[d])
+            df = row if df is None else pd.concat([df, row])
+            df.to_csv(collected_path(ticker))
+            save_snapshots([[str(exp), ticker, bar["open"], bar["high"], bar["low"], bar["close"],
+                             bar["volume"], bar["change"]]])
+    return df
+
+
+def compare_with_yahoo(live_results):
+    """Audit: for every TV snapshot whose session now exists in a freshly downloaded Yahoo
+    series, compare the two. Writes tv_vs_yahoo.csv and fills COMPARE_SUMMARY."""
+    if not os.path.exists(SNAP_CSV):
+        return pd.DataFrame()
+    snaps = pd.read_csv(SNAP_CSV)
+    yahoo = {t: df for t, df, src in live_results if src == "live" and df is not None}
+    rows = []
+    for r in snaps.itertuples(index=False):
+        y = yahoo.get(r.Ticker)
+        d = pd.Timestamp(r.Date)
+        if y is None or d not in y.index:
+            continue
+        b = y.loc[d]
+        rows.append({"Date": r.Date, "Ticker": r.Ticker,
+                     "TV_Close": r.Close, "Yahoo_Close": float(b["Close"]),
+                     "Close_Diff_%": (r.Close / b["Close"] - 1) * 100,
+                     "High_Diff_%": (r.High / b["High"] - 1) * 100,
+                     "Low_Diff_%": (r.Low / b["Low"] - 1) * 100,
+                     "Volume_Ratio": (r.Volume / b["Volume"]) if b["Volume"] else float("nan")})
+    cmp = pd.DataFrame(rows)
+    if len(cmp):
+        cmp.to_csv(COMPARE_CSV, index=False)
+        COMPARE_SUMMARY.update({
+            "bars": len(cmp),
+            "close_match_pct": float((cmp["Close_Diff_%"].abs() < 0.1).mean() * 100),
+            "median_abs_close_diff": float(cmp["Close_Diff_%"].abs().median()),
+            "median_volume_ratio": float(cmp["Volume_Ratio"].median()),
+        })
+        print(f"TV vs Yahoo: {len(cmp)} bars compared | close within 0.1%: "
+              f"{COMPARE_SUMMARY['close_match_pct']:.0f}% | median volume ratio "
+              f"{COMPARE_SUMMARY['median_volume_ratio']:.2f}")
+    return cmp
+
+
+# --------------------------------------------------------------------------- #
 # Same-day candle top-up from TradingView (Yahoo often lags one session)
 # --------------------------------------------------------------------------- #
 TV_CHANGE_TOLERANCE_PP = 0.5   # TradingView % change vs our implied change from the last cached close
@@ -290,23 +382,36 @@ def topup_one(ticker, df, exp, b=None):
 def apply_tv_topup(results):
     exp = expected_last_session()
     lag = [t for t, df, _ in results if df is not None and len(df) and df.index[-1].date() < exp]
-    if not lag:
+    nodata = [t for t, df, _ in results if df is None or not len(df)]
+    ask = lag + nodata
+    if not ask:
         return results
     bars = {}
-    for i in range(0, len(lag), 50):
-        bars.update(tv_bars(lag[i:i + 50]))
-    out, added, ratios = [], 0, []
+    for i in range(0, len(ask), 50):
+        bars.update(tv_bars(ask[i:i + 50]))
+    out, added, ratios, snaps, collected = [], 0, [], [], []
     for t, df, src in results:
-        if t in bars:
+        if t in nodata:
+            cdf = collect_unlisted(t, df, bars.get(t), exp)
+            if cdf is not None:
+                df, src = cdf, "tv-collected"
+                collected.append(f"{t}({len(cdf)})")
+        elif t in bars:
             df, ok, ratio = topup_one(t, df, exp, bars[t])
             if ok:
                 added, src = added + 1, src + "+tv"
+                b = bars[t]
+                snaps.append([str(exp), t, b["open"], b["high"], b["low"], b["close"], b["volume"], b["change"]])
                 if ratio:
                     ratios.append(ratio)
         out.append((t, df, src))
+    save_snapshots(snaps)
     med = f"{np.median(ratios):.2f}" if ratios else "n/a"
     print(f"TV top-up for session {exp}: appended {added} of {len(lag)} bars "
           f"(median volume vs 20-day average: {med})")
+    if nodata:
+        print(f"Collected from TradingView (no Yahoo data) {len(nodata)} tickers; bars so far: "
+              + (", ".join(collected) or "none"))
     for t, why in sorted(TOPUP_WHY.items()):
         print(f"  not appended {t}: {why}")
     return out
@@ -513,7 +618,13 @@ def rank_buys(df):
 # Data quality
 # --------------------------------------------------------------------------- #
 def data_issues(scan, missing):
-    rows = [{"Ticker": t, "Issue": "NO_DATA", "Detail": "no price history returned"} for t in missing]
+    rows = []
+    for t in missing:
+        c = load_collected(t)
+        rows.append({"Ticker": t, "Issue": "COLLECTING" if c is not None else "NO_DATA",
+                     "Detail": (f"no Yahoo history; collecting own daily bars from TradingView "
+                                f"({len(c)} so far, about 200 needed for signals)") if c is not None
+                     else "no price history returned"})
     if len(scan):
         ref = scan["Date"].max()
         for _, r in scan[scan["Signal"] == "INSUFFICIENT DATA"].iterrows():
@@ -854,6 +965,15 @@ def build_review_message(scan, log, summ, show_portfolio=False):
         if t1 + stopped:
             lines.append(f"Break-even is {100 / (1 + T1_R):.0f}% (a {T1_R}R target against a 1R stop, before costs). "
                          "Judge the rate only as the sample grows.")
+    if COMPARE_SUMMARY:
+        c = COMPARE_SUMMARY
+        lines += ["", "*Data check: TradingView bars vs Yahoo*",
+                  _table(["Item", "Value"], [
+                      ["Bars compared", c["bars"]],
+                      ["Close within 0.1%", f"{c['close_match_pct']:.0f}%"],
+                      ["Median close gap", f"{c['median_abs_close_diff']:.2f}%"],
+                      ["Median volume ratio", f"{c['median_volume_ratio']:.2f}"]]),
+                  "Volume ratio = TradingView volume / Yahoo volume (1.00 means identical)."]
     return "\n".join(lines)
 
 
@@ -920,6 +1040,7 @@ def run_postclose(args, settings):
         results = list(ex.map(lambda t: fetch_ticker(t, args.offline), all_t))
 
     if not args.offline and not args.no_topup:
+        compare_with_yahoo(results)
         results = apply_tv_topup(results)
 
     rows, missing = [], []
@@ -947,6 +1068,9 @@ def run_postclose(args, settings):
     log = update_signal_log(buys)
     detail, summ, summ_tv = evaluate_log(log)
     act = export_excel(scan, holdings, issues, detail, summ, summ_tv)
+    if os.path.exists(COMPARE_CSV):
+        with pd.ExcelWriter(EXCEL_FILE, engine="openpyxl", mode="a", if_sheet_exists="replace") as xw:
+            pd.read_csv(COMPARE_CSV).round(3).to_excel(xw, sheet_name="TV_vs_Yahoo", index=False)
 
     prev = []
     if os.path.exists(LAST_RUN_JSON):
