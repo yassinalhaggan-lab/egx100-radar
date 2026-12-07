@@ -224,6 +224,71 @@ def fetch_ticker(ticker, offline=False):
 
 
 # --------------------------------------------------------------------------- #
+# Same-day candle top-up from TradingView (Yahoo often lags one session)
+# --------------------------------------------------------------------------- #
+TV_CHANGE_TOLERANCE_PP = 0.5   # TradingView % change vs our implied change from the last cached close
+
+
+def tv_bar(ticker):
+    """Latest daily bar from TradingView's scanner: open/high/low/close/volume/change%."""
+    try:
+        from tradingview_ta import Interval, TA_Handler
+
+        ind = TA_Handler(symbol=ticker, screener="egypt", exchange="EGX",
+                         interval=Interval.INTERVAL_1_DAY).get_analysis().indicators
+        keys = ["open", "high", "low", "close", "volume", "change"]
+        bar = {k: ind.get(k) for k in keys}
+        return None if any(v is None for v in bar.values()) else {k: float(v) for k, v in bar.items()}
+    except Exception:
+        return None
+
+
+def topup_one(ticker, df, exp):
+    """Append the TradingView daily bar as the session `exp` when it is verifiably the
+    next bar after our last cached close. Returns (df, appended, volume_ratio)."""
+    if df.index[-1].date() >= exp:
+        return df, False, None
+    b = tv_bar(ticker)
+    if not b:
+        return df, False, None
+    o, h, l, c, v, chg = (b[k] for k in ("open", "high", "low", "close", "volume", "change"))
+    if not all(math.isfinite(x) and x > 0 for x in (o, h, l, c)):
+        return df, False, None
+    if h < max(o, c) - 1e-9 or l > min(o, c) + 1e-9:
+        return df, False, None
+    last = df.iloc[-1]
+    if all(abs(b[k] / last[k.title()] - 1) < 1e-4 for k in ("open", "high", "low", "close")):
+        return df, False, None  # identical to our last bar: no new session yet
+    if abs((c / last["Close"] - 1) * 100 - chg) > TV_CHANGE_TOLERANCE_PP:
+        return df, False, None  # not the bar that follows our last close
+    row = pd.DataFrame({"Open": [o], "High": [h], "Low": [l], "Close": [c], "Volume": [v]},
+                       index=[pd.Timestamp(exp)])
+    out = pd.concat([df, row])
+    out.to_csv(csv_path(ticker))
+    base = df["Volume"].tail(20).mean()
+    return out, True, (v / base if base else None)
+
+
+def apply_tv_topup(results):
+    exp = expected_last_session()
+    out, added, ratios = [], 0, []
+    for t, df, src in results:
+        if df is not None and len(df) and df.index[-1].date() < exp:
+            df, ok, ratio = topup_one(t, df, exp)
+            if ok:
+                added, src = added + 1, src + "+tv"
+                if ratio:
+                    ratios.append(ratio)
+            time.sleep(0.2)
+        out.append((t, df, src))
+    if added or any(df is not None and len(df) and df.index[-1].date() < exp for _, df, _ in out):
+        med = f"{np.median(ratios):.2f}" if ratios else "n/a"
+        print(f"TV top-up for session {exp}: appended {added} bars "
+              f"(median volume vs 20-day average: {med})")
+    return out
+
+
+# --------------------------------------------------------------------------- #
 # Indicators (pure pandas / numpy)
 # --------------------------------------------------------------------------- #
 def add_indicators(df):
@@ -813,6 +878,9 @@ def run_postclose(args, settings):
     with ThreadPoolExecutor(max_workers=1) as ex:
         results = list(ex.map(lambda t: fetch_ticker(t, args.offline), all_t))
 
+    if not args.offline and not args.no_topup:
+        results = apply_tv_topup(results)
+
     rows, missing = [], []
     for t, df, src in results:
         if df is None or len(df) < 30:
@@ -864,6 +932,7 @@ def main():
     ap.add_argument("--reset-tickers", action="store_true", help="restore default ticker list")
     ap.add_argument("--offline", action="store_true", help="use cached CSVs only")
     ap.add_argument("--no-tv", action="store_true", help="skip TradingView consensus filter")
+    ap.add_argument("--no-topup", action="store_true", help="do not add same-day candles from TradingView")
     ap.add_argument("--no-telegram", action="store_true", help="print instead of sending")
     args = ap.parse_args()
     settings = load_settings()
