@@ -12,5 +12,6 @@
   "round_trip_cost_pct": null,
   "regime_min_breadth_pct": null,
   "max_gap_pct": null,
-  "preopen_max_setups": 5
+  "preopen_max_setups": 5,
+  "capital_egp": 10000
 }
