@@ -201,18 +201,21 @@ def fetch_ticker(ticker, offline=False):
     """Download 2y daily data from yfinance, cache to CSV; fall back to cache."""
     if offline:
         return ticker, load_cached(ticker), "cache"
-    try:
-        import yfinance as yf
+    import yfinance as yf
 
-        df = yf.Ticker(f"{ticker}.CA").history(period="2y", interval="1d", auto_adjust=False)
-        if df is not None and len(df):
-            df = df[["Open", "High", "Low", "Close", "Volume"]].copy()
-            df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
-            df = df[~df.index.duplicated(keep="last")].dropna(subset=["Close"])
-            df.to_csv(csv_path(ticker))
-            return ticker, df, "live"
-    except Exception as e:
-        print(f"  ! {ticker}: download failed ({e})")
+    for attempt in range(3):
+        try:
+            df = yf.Ticker(f"{ticker}.CA").history(period="2y", interval="1d", auto_adjust=False)
+            if df is not None and len(df):
+                df = df[["Open", "High", "Low", "Close", "Volume"]].copy()
+                df.index = pd.to_datetime(df.index).tz_localize(None).normalize()
+                df = df[~df.index.duplicated(keep="last")].dropna(subset=["Close"])
+                df.to_csv(csv_path(ticker))
+                return ticker, df, "live"
+            break  # empty result: symbol has no data, retrying will not help
+        except Exception as e:
+            print(f"  ! {ticker}: download failed, attempt {attempt + 1}/3 ({e})")
+            time.sleep(1.5 * (attempt + 1))
     return ticker, load_cached(ticker), "cache"
 
 
@@ -535,7 +538,9 @@ def _write_sheet(xw, name, df, cols=None, color_by_signal=True):
 
 def holdings_view(scan, holdings):
     h = scan[scan["Ticker"].isin(holdings)].copy()
-    h["My_Entry"] = h["Ticker"].map(holdings)
+    h["My_Entry"] = pd.to_numeric(h["Ticker"].map(holdings), errors="coerce").astype(float)
+    for c in ("PnL_%", "My_SL", "My_T1", "My_T2"):
+        h[c] = np.nan
     has = h["My_Entry"].notna()
     h.loc[has, "PnL_%"] = (h.loc[has, "Close"] / h.loc[has, "My_Entry"] - 1) * 100
     for i in h.index[has]:
@@ -692,7 +697,9 @@ def run_postclose(args, settings):
     all_t = _dedupe(read_list(TICKERS_FILE) + list(holdings))
     print(f"Scanning {len(all_t)} tickers ({'offline' if args.offline else 'yfinance'})...")
 
-    with ThreadPoolExecutor(max_workers=6) as ex:
+    # Sequential on purpose: yfinance's sqlite cache raises "database is locked"
+    # when several threads download at once, silently dropping tickers.
+    with ThreadPoolExecutor(max_workers=1) as ex:
         results = list(ex.map(lambda t: fetch_ticker(t, args.offline), all_t))
 
     rows, missing = [], []
