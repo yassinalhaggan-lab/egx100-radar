@@ -873,9 +873,6 @@ def build_postclose_message(scan, holdings, prev_keys, issues, breadth, warn, sh
         lines.append("No new setups today.")
     if len(cont):
         lines += ["", f"*Still active ({len(cont)}):* " + ", ".join(cont["Ticker"].head(30))]
-    if len(issues):
-        lines += ["", f"Data issues: {issues['Ticker'].nunique()} stocks ("
-                      + ", ".join(issues["Ticker"].drop_duplicates().head(15)) + ")"]
     return "\n".join(lines)
 
 
