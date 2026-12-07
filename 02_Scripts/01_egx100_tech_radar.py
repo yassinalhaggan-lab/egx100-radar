@@ -231,32 +231,39 @@ TV_CHANGE_TOLERANCE_PP = 0.5   # TradingView % change vs our implied change from
 
 
 TOPUP_WHY = {}
+TV_KEYS = ["open", "high", "low", "close", "volume", "change"]
 
 
-def tv_bar(ticker):
-    """Latest daily bar from TradingView's scanner (retried: it throttles bursts)."""
-    from tradingview_ta import Interval, TA_Handler
+def _bar_from(ind):
+    bar = {k: (ind or {}).get(k) for k in TV_KEYS}
+    return None if any(v is None for v in bar.values()) else {k: float(v) for k, v in bar.items()}
 
-    for attempt in range(4):
+
+def tv_bars(tickers):
+    """Latest daily bars for many symbols in ONE scanner request (TradingView throttles
+    bursts of single requests). Returns {ticker: bar-or-None}."""
+    from tradingview_ta import Interval, get_multiple_analysis
+
+    res = {}
+    for attempt in range(3):
         try:
-            ind = TA_Handler(symbol=ticker, screener="egypt", exchange="EGX",
-                             interval=Interval.INTERVAL_1_DAY).get_analysis().indicators
-            keys = ["open", "high", "low", "close", "volume", "change"]
-            bar = {k: ind.get(k) for k in keys}
-            if any(v is None for v in bar.values()):
-                return None
-            return {k: float(v) for k, v in bar.items()}
-        except Exception:
-            time.sleep(1.5 * (attempt + 1))
-    return None
+            out = get_multiple_analysis(screener="egypt", interval=Interval.INTERVAL_1_DAY,
+                                        symbols=[f"EGX:{t}" for t in tickers])
+            for t in tickers:
+                a = out.get(f"EGX:{t}")
+                res[t] = _bar_from(a.indicators) if a else None
+            return res
+        except Exception as e:
+            print(f"  TV batch attempt {attempt + 1} failed: {type(e).__name__}")
+            time.sleep(3 * (attempt + 1))
+    return {t: None for t in tickers}
 
 
-def topup_one(ticker, df, exp):
+def topup_one(ticker, df, exp, b=None):
     """Append the TradingView daily bar as the session `exp` when it is verifiably the
     next bar after our last cached close. Returns (df, appended, volume_ratio)."""
     if df.index[-1].date() >= exp:
         return df, False, None
-    b = tv_bar(ticker)
     if not b:
         TOPUP_WHY[ticker] = "no TV data"
         return df, False, None
@@ -282,22 +289,26 @@ def topup_one(ticker, df, exp):
 
 def apply_tv_topup(results):
     exp = expected_last_session()
+    lag = [t for t, df, _ in results if df is not None and len(df) and df.index[-1].date() < exp]
+    if not lag:
+        return results
+    bars = {}
+    for i in range(0, len(lag), 50):
+        bars.update(tv_bars(lag[i:i + 50]))
     out, added, ratios = [], 0, []
     for t, df, src in results:
-        if df is not None and len(df) and df.index[-1].date() < exp:
-            df, ok, ratio = topup_one(t, df, exp)
+        if t in bars:
+            df, ok, ratio = topup_one(t, df, exp, bars[t])
             if ok:
                 added, src = added + 1, src + "+tv"
                 if ratio:
                     ratios.append(ratio)
-            time.sleep(0.5)
         out.append((t, df, src))
-    if added or any(df is not None and len(df) and df.index[-1].date() < exp for _, df, _ in out):
-        med = f"{np.median(ratios):.2f}" if ratios else "n/a"
-        print(f"TV top-up for session {exp}: appended {added} bars "
-              f"(median volume vs 20-day average: {med})")
-        for t, why in sorted(TOPUP_WHY.items()):
-            print(f"  not appended {t}: {why}")
+    med = f"{np.median(ratios):.2f}" if ratios else "n/a"
+    print(f"TV top-up for session {exp}: appended {added} of {len(lag)} bars "
+          f"(median volume vs 20-day average: {med})")
+    for t, why in sorted(TOPUP_WHY.items()):
+        print(f"  not appended {t}: {why}")
     return out
 
 
