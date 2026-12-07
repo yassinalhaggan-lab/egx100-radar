@@ -1,0 +1,16 @@
+{
+  "_help": {
+    "min_avg_value_egp": "Exclude buys whose 20-day average traded value (EGP) is below this. null = off",
+    "max_adv_pct": "Cap shares at this percent of 20-day average daily volume. null = off",
+    "round_trip_cost_pct": "Round-trip commission+slippage as a fraction of entry (0.004 = 0.4%). null = 0",
+    "regime_min_breadth_pct": "Suppress buys when percent of scanned stocks above EMA50 is below this. null = off",
+    "max_gap_pct": "Pre-open plan: skip a setup if the open gaps more than this percent from entry. null = not shown",
+    "preopen_max_setups": "How many setups the pre-open message lists"
+  },
+  "min_avg_value_egp": null,
+  "max_adv_pct": null,
+  "round_trip_cost_pct": null,
+  "regime_min_breadth_pct": null,
+  "max_gap_pct": null,
+  "preopen_max_setups": 5
+}
