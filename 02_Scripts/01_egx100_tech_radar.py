@@ -698,88 +698,109 @@ def export_excel(scan, holdings, issues, detail, summ, summ_tv):
 # --------------------------------------------------------------------------- #
 # Telegram
 # --------------------------------------------------------------------------- #
-def _fmt_setup(r):
-    return (f"• *{r['Ticker']}* — {r['Signal']}\n"
-            f"  Entry {r['Entry']:.2f} | SL {r['Stop_Loss']:.2f} | "
-            f"T1 {r['Target_1']:.2f} | T2 {r['Target_2']:.2f} | Shares {int(r['Rec_Shares'])}")
+SIGNAL_INFO = {
+    "BREAKOUT BUY": ("BREAKOUT", "price pushed above its 20-day high on strong volume"),
+    "HIDDEN GEM": ("HIDDEN GEM", "quiet accumulation: volume building before a move"),
+    "PULLBACK ENTRY": ("PULLBACK", "uptrend stock that dipped back to its moving average"),
+}
+SIGNAL_ORDER = ["BREAKOUT BUY", "PULLBACK ENTRY", "HIDDEN GEM"]
+LEGEND = ("Buy = planned entry price | Stop = sell if price falls to this level | "
+          "T1/T2 = profit targets | Shares = position size")
+
+
+def _table(headers, rows):
+    """Monospace table for a Telegram code block (renders aligned on any phone)."""
+    rows = [[str(c) for c in r] for r in rows]
+    w = [max(len(h), *(len(r[i]) for r in rows)) if rows else len(h) for i, h in enumerate(headers)]
+    fmt = lambda r: " ".join(c.ljust(w[i]) if i == 0 else c.rjust(w[i]) for i, c in enumerate(r))
+    return "```\n" + "\n".join([fmt(headers), " ".join("-" * x for x in w)] + [fmt(r) for r in rows]) + "\n```"
+
+
+def _setup_tables(df):
+    """One small table per setup type, each with a plain-English one-liner."""
+    out = []
+    for sig in SIGNAL_ORDER:
+        g = df[df["Signal"] == sig]
+        if not len(g):
+            continue
+        name, meaning = SIGNAL_INFO[sig]
+        out += [f"*{name}* ({len(g)}) - {meaning}",
+                _table(["Stock", "Buy", "Stop", "T1", "T2", "Shares"],
+                       [[r["Ticker"], f"{r['Entry']:.2f}", f"{r['Stop_Loss']:.2f}", f"{r['Target_1']:.2f}",
+                         f"{r['Target_2']:.2f}", int(r["Rec_Shares"])] for _, r in g.iterrows()])]
+    return out
 
 
 def build_postclose_message(scan, holdings, prev_keys, issues, breadth, warn, show_portfolio=False, settings=None):
-    lines = [f"*EGX100 Radar — data as of {scan['Date'].max()}*"]
+    lines = ["*EGX100 DAILY SCAN*", f"Session: {scan['Date'].max()} (after market close)"]
     if warn:
         lines += ["", warn]
-    if show_portfolio:
-        ex = scan[(scan["Signal"] == "EXIT / TAKE PROFIT") & scan["Ticker"].isin(holdings)]
-        lines += ["", "*PORTFOLIO EXIT ALERTS*"]
-        if len(ex):
-            for _, r in ex.iterrows():
-                lines.append(f"• *{r['Ticker']}* close {r['Close']:.2f} | RSI {r['RSI14']:.0f} | {r['Notes']}")
-        else:
-            lines.append("None")
-
     buys = rank_buys(eligible_buys(scan))
     keys = buys["Ticker"] + "|" + buys["Signal"]
     is_new = ~keys.isin(prev_keys)
     new, cont = buys[is_new.values], buys[~is_new.values]
+    n_exit = int((scan["Signal"] == "EXIT / TAKE PROFIT").sum())
+    mood = ""
+    if math.isfinite(breadth):
+        mood = " (weak)" if breadth < 40 else " (strong)" if breadth > 60 else " (neutral)"
+    lines += ["", "*Market snapshot*",
+              _table(["Item", "Value"], [
+                  ["Stocks scanned", len(scan)],
+                  ["New buy setups", len(new)],
+                  ["Still active", len(cont)],
+                  ["Exit / take-profit", n_exit],
+                  ["Above 50-day avg", f"{breadth:.0f}%{mood}" if math.isfinite(breadth) else "n/a"],
+              ])]
     held = held_back_line(scan, settings or {})
     if held:
         lines += ["", held]
     lines += ["", f"*NEW BUY SETUPS ({len(new)})*"]
     if len(new):
-        lines += [_fmt_setup(r) for _, r in new.head(MAX_TELEGRAM_SETUPS).iterrows()]
+        lines += _setup_tables(new.head(MAX_TELEGRAM_SETUPS))
+        lines += ["", LEGEND]
     else:
-        lines.append("None")
+        lines.append("No new setups today.")
     if len(cont):
-        lines += ["", f"Still active ({len(cont)}): " + ", ".join(cont["Ticker"].head(30))]
-    if math.isfinite(breadth):
-        lines += ["", f"Breadth: {breadth:.0f}% of scanned stocks above EMA50"]
+        lines += ["", f"*Still active ({len(cont)}):* " + ", ".join(cont["Ticker"].head(30))]
     if len(issues):
-        names = ", ".join(issues["Ticker"].drop_duplicates().head(15))
-        lines.append(f"Data issues: {issues['Ticker'].nunique()} tickers ({names})")
+        lines += ["", f"Data issues: {issues['Ticker'].nunique()} stocks ("
+                      + ", ".join(issues["Ticker"].drop_duplicates().head(15)) + ")"]
     return "\n".join(lines)
 
 
 def trigger_text(r):
     s = r["Signal"]
     if s == "BREAKOUT BUY":
-        return f"Trigger: holds above {r['High_20']:.2f} with relative volume >= 1.5"
+        return f"buy only if it holds above {r['High_20']:.2f} with strong volume"
     if s == "PULLBACK ENTRY":
-        return f"Trigger: entry near EMA20 {r['EMA20']:.2f}; fails on a close below EMA50 {r['EMA50']:.2f}"
-    return "Quiet accumulation: no volume trigger, entry near last close"
+        return f"buy near {r['EMA20']:.2f}; cancel if it closes below {r['EMA50']:.2f}"
+    return "quiet accumulation: no volume trigger, buy near the last close"
 
 
 def build_preopen_message(scan, holdings, settings, warn):
-    lines = [f"*EGX100 Pre-open plan — based on close of {scan['Date'].max()}*"]
+    lines = ["*EGX100 PRE-OPEN PLAN*", f"Based on the close of {scan['Date'].max()}"]
     if warn:
         lines += ["", warn]
-    if settings.get("show_portfolio"):
-        hv = holdings_view(scan, holdings)
-        lines += ["", "*PORTFOLIO*"]
-        if len(hv):
-            for _, r in hv.iterrows():
-                extra = ""
-                if pd.notna(r.get("My_Entry")):
-                    extra = (f" | P&L {r['PnL_%']:+.1f}% | SL {r['My_SL']:.2f} | "
-                             f"T1 {r['My_T1']:.2f} | T2 {r['My_T2']:.2f}")
-                flag = "  *EXIT SIGNAL*" if r["Signal"] == "EXIT / TAKE PROFIT" else ""
-                lines.append(f"• *{r['Ticker']}* {r['Signal']}{flag}\n"
-                             f"  Close {r['Close']:.2f} | EMA20 {r['EMA20']:.2f} | EMA50 {r['EMA50']:.2f}{extra}")
-        else:
-            lines.append("No holdings listed")
-
     buys = rank_buys(eligible_buys(scan)).head(int(settings.get("preopen_max_setups") or 5))
     held = held_back_line(scan, settings)
     if held:
         lines += ["", held]
-    lines += ["", f"*TOP SETUPS ({len(buys)})*"]
+    lines += ["", f"*TOP SETUPS TO WATCH ({len(buys)})*"]
     if len(buys):
-        for _, r in buys.iterrows():
-            lines.append(_fmt_setup(r) + f"\n  {trigger_text(r)}")
+        lines.append(_table(["Stock", "Type", "Buy", "Stop", "T1", "Shares"],
+                            [[r["Ticker"], {"HIDDEN GEM": "GEM"}.get(SIGNAL_INFO[r["Signal"]][0], SIGNAL_INFO[r["Signal"]][0]), f"{r['Entry']:.2f}",
+                              f"{r['Stop_Loss']:.2f}", f"{r['Target_1']:.2f}", int(r["Rec_Shares"])]
+                             for _, r in buys.iterrows()]))
+        lines += ["", "*When to buy*"]
+        lines += [f"- {r['Ticker']}: {trigger_text(r)}" for _, r in buys.iterrows()]
     else:
-        lines.append("None")
-    lines += ["", "Re-size shares from your actual entry price."]
+        lines.append("No setups to watch today.")
+    lines += ["", "*Rules for the open*",
+              "- Re-size shares from your actual entry price.",
+              "- Always place the Stop level as soon as you buy."]
     if settings.get("max_gap_pct") is not None:
-        lines.append(f"Skip a setup if the open gaps more than {settings['max_gap_pct']}% from its entry.")
+        lines.append(f"- Skip a setup if the open gaps more than {settings['max_gap_pct']}% from its Buy price.")
+    lines += ["", LEGEND]
     return "\n".join(lines)
 
 
@@ -787,48 +808,38 @@ def build_review_message(scan, log, summ, show_portfolio=False):
     """After-session review: did today's bar confirm yesterday's plan, and how is the
     logged track record doing against the break-even implied by the 1.5R / 1R rules."""
     today = scan["Date"].max()
-    lines = [f"*EGX100 Session review — {today}*"]
+    lines = ["*EGX100 SESSION REVIEW*", f"Session: {today}"]
     prior = sorted(d for d in log["Date"].astype(str).unique() if d < today) if len(log) else []
     if not prior:
         lines += ["", "No earlier plan to review yet."]
     else:
         prev = prior[-1]
         sigs = log[log["Date"].astype(str) == prev]
-        lines += ["", f"*Plan of {prev} vs today's session*"]
-        changes = []
+        lines += ["", f"*How the plan of {prev} did today*"]
+        rows, changes = [], []
         for r in sigs.itertuples(index=False):
             px = load_cached(r.Ticker)
             bar = None if px is None else px[px.index == pd.Timestamp(today)]
             if bar is None or not len(bar):
-                lines.append(f"• *{r.Ticker}* ({r.Signal}): no price bar for today")
+                rows.append([r.Ticker, f"{r.Entry:.2f}", "-", "-", "no data"])
                 continue
             b = bar.iloc[0]
             gap, chg = (b["Open"] / r.Entry - 1) * 100, (b["Close"] / r.Entry - 1) * 100
             changes.append(chg)
             if b["Low"] <= r.Stop_Loss:
-                note = "hit stop" + (" (also touched T1; stop assumed first)" if b["High"] >= r.Target_1 else "")
+                res = "STOPPED"
             elif b["High"] >= r.Target_2:
-                note = "reached T2"
+                res = "T2 HIT"
             elif b["High"] >= r.Target_1:
-                note = "reached T1"
+                res = "T1 HIT"
             else:
-                note = f"closed {chg:+.1f}% vs entry"
-            lines.append(f"• *{r.Ticker}* ({r.Signal}): open gap {gap:+.1f}% | low {b['Low']:.2f} | "
-                         f"high {b['High']:.2f} | close {b['Close']:.2f} -> {note}")
+                res = f"{chg:+.1f}%"
+            rows.append([r.Ticker, f"{r.Entry:.2f}", f"{gap:+.1f}%", f"{b['Close']:.2f}", res])
+        lines.append(_table(["Stock", "Entry", "Gap", "Close", "Result"], rows))
+        lines.append("Gap = today's open vs planned entry | Result = hit stop / target, or close vs entry")
         if changes:
             up = sum(c > 0 for c in changes)
-            lines.append(f"Closed above entry: {up} of {len(changes)} | average move vs entry {np.mean(changes):+.1f}%")
-
-    if show_portfolio:
-        hold = scan[scan["Ticker"].isin(read_holdings())]
-        if len(hold):
-            lines += ["", "*Your holdings today*"]
-            for _, r in hold.iterrows():
-                px = load_cached(r["Ticker"])
-                d1 = ""
-                if px is not None and len(px) > 1:
-                    d1 = f" | day {(px['Close'].iloc[-1] / px['Close'].iloc[-2] - 1) * 100:+.1f}%"
-                lines.append(f"• *{r['Ticker']}* {r['Signal']} | close {r['Close']:.2f}{d1}")
+            lines += ["", f"Closed above entry: {up} of {len(changes)} | average move {np.mean(changes):+.1f}%"]
 
     t1, stopped = resolved_stats(summ)
     total = int(summ[summ.iloc[:, 0] == "ALL"]["Signals"].iloc[0]) if len(summ) else 0
@@ -836,13 +847,13 @@ def build_review_message(scan, log, summ, show_portfolio=False):
     if total == 0:
         lines.append("No logged signals yet.")
     else:
-        line = f"Logged signals: {total} | reached T1 before stop: {t1} | stopped: {stopped}"
+        rows = [["Signals logged", total], ["Reached T1 first", t1], ["Stopped out first", stopped]]
         if t1 + stopped:
-            be = 100 / (1 + T1_R)
-            line += (f" | T1-before-stop rate {t1 / (t1 + stopped) * 100:.0f}% "
-                     f"(break-even for a {T1_R}R target against a 1R stop is {be:.0f}%, before costs)")
-        lines.append(line)
-        lines.append("Judge this only as the sample grows.")
+            rows.append(["Success rate", f"{t1 / (t1 + stopped) * 100:.0f}%"])
+        lines.append(_table(["Item", "Value"], rows))
+        if t1 + stopped:
+            lines.append(f"Break-even is {100 / (1 + T1_R):.0f}% (a {T1_R}R target against a 1R stop, before costs). "
+                         "Judge the rate only as the sample grows.")
     return "\n".join(lines)
 
 
@@ -861,6 +872,12 @@ def send_telegram(text):
             print("Telegram alert sent.")
             return True
         print(f"Telegram error {resp.status_code}: {resp.text[:200]}")
+        if resp.status_code == 400:  # formatting rejected: resend without Markdown
+            r2 = requests.post(f"https://api.telegram.org/bot{token}/sendMessage",
+                               json={"chat_id": chat, "text": text.replace("```", "")[:4000]}, timeout=30)
+            if r2.ok:
+                print("Telegram alert sent (plain text fallback).")
+                return True
     except Exception as e:
         print(f"Telegram failed: {e}")
     return False
