@@ -86,11 +86,11 @@ DEFAULT_SETTINGS = {
 # tickers taken from stockanalysis / egxbot. The last 15 are unverified guesses;
 # any that return no data appear in the Data_Issues sheet. Verify on TradingView.
 DEFAULT_TICKERS = """
-COMI EGTS VLMR VLMRA ELEC ETEL HRHO MPRC OCDI PHDC SKPC SVCE SWDY TMGH GBCO CSAG ENGC HDBK HELI KABO
+COMI EGTS ELEC ETEL HRHO MPRC OCDI PHDC SKPC SVCE SWDY TMGH GBCO CSAG ENGC HDBK HELI KABO
 ORWE POUL RAYA ZMID ABUK MBSC MCQE AMOC CIEB NIPH EAST PHAR SCEM EXPA ALCN AMER AMIA ATQA BTFH DSCW
 EGAL GPPL JUFO MPCI ORHD OIH SDTI ADIB ARCC ORAS EMFD ARAB CLHO EFID MFPC MTIE ISPH CNFN FWRY RMDA
-OFH ISMQ PRDC EFIH MCRO TAQA VALU BONY GOUR CCAP MASR ELKA ASPI COSG ELSH MPCO NCCW PRCL ZEOT DAPH
-UEGC ASCM EHDR ETRS ISMA LCSW UNIP KZPC OBRI SIPC ICFC ATLC GDWA ACTF MEPA
+OFH ISMQ PRDC EFIH MCRO CCAP MASR ELKA ASPI COSG ELSH MPCO NCCW PRCL ZEOT DAPH
+UEGC ASCM EHDR ETRS ISMA LCSW UNIP KZPC OBRI SIPC ICFC ATLC GDWA MEPA
 """.split()
 
 
@@ -265,7 +265,11 @@ def add_indicators(df):
 # --------------------------------------------------------------------------- #
 def classify(df):
     """Classify the latest bar. Returns (signal, notes list, flags dict)."""
-    r, p = df.iloc[-1], df.iloc[-2]
+    return classify_rows(df.iloc[-1], df.iloc[-2])
+
+
+def classify_rows(r, p):
+    """Classify one bar `r` given the previous bar `p` (both with indicators)."""
     need = ["EMA20", "EMA50", "EMA200", "RSI14", "ATR14", "High_20", "Rel_Vol", "OBV_MA20"]
     if r[need].isna().any():
         return "INSUFFICIENT DATA", [], {}
