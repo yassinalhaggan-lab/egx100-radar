@@ -234,17 +234,21 @@ TOPUP_WHY = {}
 
 
 def tv_bar(ticker):
-    """Latest daily bar from TradingView's scanner: open/high/low/close/volume/change%."""
-    try:
-        from tradingview_ta import Interval, TA_Handler
+    """Latest daily bar from TradingView's scanner (retried: it throttles bursts)."""
+    from tradingview_ta import Interval, TA_Handler
 
-        ind = TA_Handler(symbol=ticker, screener="egypt", exchange="EGX",
-                         interval=Interval.INTERVAL_1_DAY).get_analysis().indicators
-        keys = ["open", "high", "low", "close", "volume", "change"]
-        bar = {k: ind.get(k) for k in keys}
-        return None if any(v is None for v in bar.values()) else {k: float(v) for k, v in bar.items()}
-    except Exception:
-        return None
+    for attempt in range(4):
+        try:
+            ind = TA_Handler(symbol=ticker, screener="egypt", exchange="EGX",
+                             interval=Interval.INTERVAL_1_DAY).get_analysis().indicators
+            keys = ["open", "high", "low", "close", "volume", "change"]
+            bar = {k: ind.get(k) for k in keys}
+            if any(v is None for v in bar.values()):
+                return None
+            return {k: float(v) for k, v in bar.items()}
+        except Exception:
+            time.sleep(1.5 * (attempt + 1))
+    return None
 
 
 def topup_one(ticker, df, exp):
@@ -286,7 +290,7 @@ def apply_tv_topup(results):
                 added, src = added + 1, src + "+tv"
                 if ratio:
                     ratios.append(ratio)
-            time.sleep(0.2)
+            time.sleep(0.5)
         out.append((t, df, src))
     if added or any(df is not None and len(df) and df.index[-1].date() < exp for _, df, _ in out):
         med = f"{np.median(ratios):.2f}" if ratios else "n/a"
