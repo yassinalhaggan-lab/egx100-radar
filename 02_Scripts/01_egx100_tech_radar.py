@@ -426,7 +426,8 @@ def freshness_warning(scan):
 # --------------------------------------------------------------------------- #
 # Signal log + performance tracking
 # --------------------------------------------------------------------------- #
-LOG_COLS = ["Date", "Ticker", "Signal", "Entry", "Stop_Loss", "Target_1", "Target_2"]
+LOG_COLS = ["Date", "Ticker", "Signal", "Entry", "Stop_Loss", "Target_1", "Target_2",
+            "RSI14", "Rel_Vol", "TV_Reco"]
 
 
 def update_signal_log(buys):
@@ -467,27 +468,41 @@ def evaluate_log(log):
                 last_close = float(fwd["Close"].iloc[-1])
         rows.append({**r._asdict(), "Status": status, "Bars_Since": bars, "Last_Close": last_close})
     detail = pd.DataFrame(rows)
-    cols = ["Signal", "Signals", "Stopped", "Reached_T1", "Reached_T2", "Still_Running", "No_Data"]
-    if not len(detail):
-        return detail, pd.DataFrame(columns=cols)
+    return detail, summarize_by(detail, "Signal"), summarize_by(detail, "TV_Reco")
 
-    def summarize(g):
-        s = g["Status"]
-        return pd.Series({
-            "Signals": len(g),
-            "Stopped": int((s == "STOPPED").sum()),
-            "Reached_T1": int(s.isin(["T1_HIT", "T1_THEN_SL", "T2_HIT"]).sum()),
-            "Reached_T2": int((s == "T2_HIT").sum()),
-            "Still_Running": int(s.isin(["OPEN", "T1_HIT"]).sum()),
-            "No_Data": int((s == "NO_DATA").sum()),
-        })
 
-    out = []
-    for name, g in list(detail.groupby("Signal")) + [("ALL", detail)]:
-        row = summarize(g).to_dict()
-        row["Signal"] = name
-        out.append(row)
-    return detail, pd.DataFrame(out)[cols]
+SUMMARY_COLS = ["Signals", "Stopped", "Reached_T1", "Reached_T2", "Still_Running", "No_Data"]
+
+
+def _summarize(g):
+    s = g["Status"]
+    return {
+        "Signals": len(g),
+        "Stopped": int((s == "STOPPED").sum()),
+        "Reached_T1": int(s.isin(["T1_HIT", "T1_THEN_SL", "T2_HIT"]).sum()),
+        "Reached_T2": int((s == "T2_HIT").sum()),
+        "Still_Running": int(s.isin(["OPEN", "T1_HIT"]).sum()),
+        "No_Data": int((s == "NO_DATA").sum()),
+    }
+
+
+def summarize_by(detail, col):
+    """Outcome counts per value of `col`, plus an ALL row."""
+    if not len(detail) or col not in detail:
+        return pd.DataFrame(columns=[col] + SUMMARY_COLS)
+    d = detail.copy()
+    d[col] = d[col].fillna("not checked").replace("", "not checked")
+    out = [{col: name, **_summarize(g)} for name, g in d.groupby(col)]
+    out.append({col: "ALL", **_summarize(d)})
+    return pd.DataFrame(out)[[col] + SUMMARY_COLS]
+
+
+def resolved_stats(summ):
+    """(reached_T1, stopped) from the ALL row of a summary table."""
+    if not len(summ):
+        return 0, 0
+    r = summ[summ.iloc[:, 0] == "ALL"].iloc[0]
+    return int(r["Reached_T1"]), int(r["Stopped"])
 
 
 # --------------------------------------------------------------------------- #
@@ -552,7 +567,7 @@ def holdings_view(scan, holdings):
     return h
 
 
-def export_excel(scan, holdings, issues, detail, summ):
+def export_excel(scan, holdings, issues, detail, summ, summ_tv):
     exits_h = scan[(scan["Signal"] == "EXIT / TAKE PROFIT") & scan["Ticker"].isin(holdings)]
     act = pd.concat([exits_h, rank_buys(eligible_buys(scan))])
     with pd.ExcelWriter(EXCEL_FILE, engine="openpyxl") as xw:
@@ -562,6 +577,7 @@ def export_excel(scan, holdings, issues, detail, summ):
         _write_sheet(xw, "Data_Issues", issues, color_by_signal=False)
         _write_sheet(xw, "Signal_Performance", detail, color_by_signal=False)
         _write_sheet(xw, "Performance_Summary", summ, color_by_signal=False)
+        _write_sheet(xw, "Summary_By_TV", summ_tv, color_by_signal=False)
     scan.to_csv(SCAN_CSV, index=False)
     return act
 
@@ -646,6 +662,68 @@ def build_preopen_message(scan, holdings, settings, warn):
     return "\n".join(lines)
 
 
+def build_review_message(scan, log, summ):
+    """After-session review: did today's bar confirm yesterday's plan, and how is the
+    logged track record doing against the break-even implied by the 1.5R / 1R rules."""
+    today = scan["Date"].max()
+    lines = [f"*EGX100 Session review — {today}*"]
+    prior = sorted(d for d in log["Date"].astype(str).unique() if d < today) if len(log) else []
+    if not prior:
+        lines += ["", "No earlier plan to review yet."]
+    else:
+        prev = prior[-1]
+        sigs = log[log["Date"].astype(str) == prev]
+        lines += ["", f"*Plan of {prev} vs today's session*"]
+        changes = []
+        for r in sigs.itertuples(index=False):
+            px = load_cached(r.Ticker)
+            bar = None if px is None else px[px.index == pd.Timestamp(today)]
+            if bar is None or not len(bar):
+                lines.append(f"• *{r.Ticker}* ({r.Signal}): no price bar for today")
+                continue
+            b = bar.iloc[0]
+            gap, chg = (b["Open"] / r.Entry - 1) * 100, (b["Close"] / r.Entry - 1) * 100
+            changes.append(chg)
+            if b["Low"] <= r.Stop_Loss:
+                note = "hit stop" + (" (also touched T1; stop assumed first)" if b["High"] >= r.Target_1 else "")
+            elif b["High"] >= r.Target_2:
+                note = "reached T2"
+            elif b["High"] >= r.Target_1:
+                note = "reached T1"
+            else:
+                note = f"closed {chg:+.1f}% vs entry"
+            lines.append(f"• *{r.Ticker}* ({r.Signal}): open gap {gap:+.1f}% | low {b['Low']:.2f} | "
+                         f"high {b['High']:.2f} | close {b['Close']:.2f} -> {note}")
+        if changes:
+            up = sum(c > 0 for c in changes)
+            lines.append(f"Closed above entry: {up} of {len(changes)} | average move vs entry {np.mean(changes):+.1f}%")
+
+    hold = scan[scan["Ticker"].isin(read_holdings())]
+    if len(hold):
+        lines += ["", "*Your holdings today*"]
+        for _, r in hold.iterrows():
+            px = load_cached(r["Ticker"])
+            d1 = ""
+            if px is not None and len(px) > 1:
+                d1 = f" | day {(px['Close'].iloc[-1] / px['Close'].iloc[-2] - 1) * 100:+.1f}%"
+            lines.append(f"• *{r['Ticker']}* {r['Signal']} | close {r['Close']:.2f}{d1}")
+
+    t1, stopped = resolved_stats(summ)
+    total = int(summ[summ.iloc[:, 0] == "ALL"]["Signals"].iloc[0]) if len(summ) else 0
+    lines += ["", "*Track record so far*"]
+    if total == 0:
+        lines.append("No logged signals yet.")
+    else:
+        line = f"Logged signals: {total} | reached T1 before stop: {t1} | stopped: {stopped}"
+        if t1 + stopped:
+            be = 100 / (1 + T1_R)
+            line += (f" | T1-before-stop rate {t1 / (t1 + stopped) * 100:.0f}% "
+                     f"(break-even for a {T1_R}R target against a 1R stop is {be:.0f}%, before costs)")
+        lines.append(line)
+        lines.append("Judge this only as the sample grows.")
+    return "\n".join(lines)
+
+
 def send_telegram(text):
     token, chat = os.getenv("TELEGRAM_BOT_TOKEN"), os.getenv("TELEGRAM_CHAT_ID")
     if not token or not chat:
@@ -725,8 +803,8 @@ def run_postclose(args, settings):
 
     buys = eligible_buys(scan)
     log = update_signal_log(buys)
-    detail, summ = evaluate_log(log)
-    act = export_excel(scan, holdings, issues, detail, summ)
+    detail, summ, summ_tv = evaluate_log(log)
+    act = export_excel(scan, holdings, issues, detail, summ, summ_tv)
 
     prev = []
     if os.path.exists(LAST_RUN_JSON):
@@ -743,6 +821,7 @@ def run_postclose(args, settings):
     if len(summ):
         print("\nSignal performance so far:\n" + summ.to_string(index=False))
     dispatch(msg, args)
+    dispatch(build_review_message(scan, log, summ), args)
 
 
 def main():
